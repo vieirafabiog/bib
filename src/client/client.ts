@@ -162,14 +162,16 @@ export class BibClient {
   };
 
   constructor(options: BibClientOptions = {}) {
+    // Use nullish coalescing so explicit `{ endpoint: undefined }` keys from
+    // wrapper hooks (like useBib) never overwrite default values.
     this.options = {
-      endpoint: '/__bib_ws__',
-      autoReconnect: true,
-      reconnectBaseDelayMs: 400,
-      reconnectMaxDelayMs: 8_000,
-      heartbeatIntervalMs: 15_000,
-      heartbeatTimeoutMs: 10_000,
       ...options,
+      endpoint: options.endpoint ?? '/__bib_ws__',
+      autoReconnect: options.autoReconnect ?? true,
+      reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? 400,
+      reconnectMaxDelayMs: options.reconnectMaxDelayMs ?? 8_000,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 15_000,
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 10_000,
     };
     this._sessionId = options.sessionId ?? '';
     this.pendingUrl = options.initialUrl;

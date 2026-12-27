@@ -222,4 +222,28 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
     expect(ws.sent).toContainEqual({ type: 'destroy' });
     host.remove();
   });
+
+  it('uses default /__bib_ws__ endpoint cleanly when optional props are omitted', async () => {
+    MockWs.instances = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <BibViewport
+          url="https://example.com/"
+          WebSocket={MockWs as unknown as typeof WebSocket}
+        />
+      );
+    });
+
+    expect(MockWs.instances.length).toBe(1);
+    expect(MockWs.instances[0]!.url).toContain('/__bib_ws__');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
 });
