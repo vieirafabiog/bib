@@ -1,5 +1,11 @@
 import { useState } from 'react';
 import { CodeBlock } from '../components/CodeBlock';
+import {
+  ContextPersistenceMockup,
+  DomVsVideoMockup,
+  LiveFlowPreview,
+  UseCaseWireframes,
+} from '../components/HomeMockups';
 
 interface HomePageProps {
   repoUrl: string;
@@ -84,11 +90,25 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
         </div>
       </section>
 
+      <section className="hero-preview">
+        <LiveFlowPreview />
+      </section>
+
+      <section className="home-section">
+        <h2>Where teams use bib</h2>
+        <p>
+          When you need external web applications to live inside your own interface without losing
+          real authentication, responsive layout, or native text clarity.
+        </p>
+        <UseCaseWireframes />
+      </section>
+
       <section className="home-section">
         <h2>Minimal by default</h2>
         <p>
-          No baked-in toolbars or labels on the frontend, and no forced authentication or database on
-          the backend. Plug it into your existing stack in a few lines.
+          No baked-in toolbars, status bars, or branding on the frontend, and no forced login system
+          or database on the backend. Drop it into your stack in a few lines and build whatever UI
+          fits your product.
         </p>
         <div className="code-tabs" role="tablist">
           <button
@@ -127,38 +147,14 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
       </section>
 
       <section className="home-section">
-        <h2>How it works</h2>
-        <div className="steps-grid">
-          <div className="step-item">
-            <div className="step-num">01</div>
-            <h3>Real domain on the server</h3>
-            <p>
-              Each session runs inside an isolated Playwright context on the site&apos;s real
-              origin, so SAML, Microsoft Entra ID, reCAPTCHA, and strict cookies work normally.
-            </p>
-          </div>
-          <div className="step-item">
-            <div className="step-num">02</div>
-            <h3>Live DOM &amp; CSS over WebSocket</h3>
-            <p>
-              Instead of video frames, the server sends structured stylesheets and keyed HTML only
-              when the page changes. The client patches the DOM in place without flicker.
-            </p>
-          </div>
-          <div className="step-item">
-            <div className="step-num">03</div>
-            <h3>You own the UI and sessions</h3>
-            <p>
-              Build your own tabs, address bars, and access controls. Save and restore complete
-              authenticated user contexts (including <code>HttpOnly</code> cookies) as JSON.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section className="home-section">
-        <h2>Compared to alternatives</h2>
-        <div className="table-wrap">
+        <h2>Why DOM streaming feels different from video</h2>
+        <p>
+          Video-based remote browsers encode pixels nonstop and soften text on Retina and HiDPI
+          displays. Because <code>bib</code> streams the actual HTML and CSSOM, your user&apos;s
+          browser renders real fonts, native scrolling, and zero traffic when the page is idle.
+        </p>
+        <DomVsVideoMockup />
+        <div className="table-wrap" style={{ marginTop: 28 }}>
           <table>
             <thead>
               <tr>
@@ -205,32 +201,69 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
       </section>
 
       <section className="home-section">
-        <h2>Built for production portals and intranets</h2>
+        <h2>Save a user&apos;s login once, reuse it across sessions</h2>
+        <p>
+          Export a live session&apos;s complete state — including <code>HttpOnly</code> cookies,{' '}
+          <code>localStorage</code>, and <code>sessionStorage</code> — as plain JSON. Encrypt and
+          store it in your own database, then pass it back when the user returns.
+        </p>
+        <ContextPersistenceMockup />
+      </section>
+
+      <section className="home-section">
+        <h2>How it works under the hood</h2>
+        <div className="steps-grid">
+          <div className="step-item">
+            <div className="step-num">01</div>
+            <h3>Real domain on the server</h3>
+            <p>
+              Each session runs inside an isolated Playwright context on the site&apos;s real
+              origin, so SAML, Microsoft Entra ID, reCAPTCHA, and strict cookies work normally.
+            </p>
+          </div>
+          <div className="step-item">
+            <div className="step-num">02</div>
+            <h3>Keyed DOM morphing</h3>
+            <p>
+              Stylesheets are reconciled by key so active CSS never drops, and DOM nodes match by
+              stable IDs so focused inputs, images, and scroll positions stay steady.
+            </p>
+          </div>
+          <div className="step-item">
+            <div className="step-num">03</div>
+            <h3>Resilient by default</h3>
+            <p>
+              Dropped WebSockets stay alive in a 2-minute grace window on the server and reconnect
+              with exponential backoff without losing open forms or page state.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section className="home-section">
+        <h2>Everything included in one small package</h2>
         <ul className="plain-list">
           <li>
-            <strong>Portable user contexts:</strong> Export cookies (including{' '}
-            <code>HttpOnly</code>), <code>localStorage</code>, and <code>sessionStorage</code> as
-            JSON and restore them cleanly in a new session.
+            <strong>Four clean entrypoints:</strong> <code>bib/server</code> for Node.js,{' '}
+            <code>bib/client</code> for vanilla JS, <code>bib/react</code> for React 18/19, and{' '}
+            <code>bib/protocol</code> for shared TypeScript types.
           </li>
           <li>
-            <strong>Automatic reconnection:</strong> Disconnected WebSockets stay alive in a 2-minute
-            grace window and resume with live form and page state intact.
-          </li>
-          <li>
-            <strong>Modern web support:</strong> Handles open Shadow DOM, nested iframes (even when
-            nested frames also block embedding), <code>&lt;canvas&gt;</code>, hover menus, inner
-            scroll containers, popups, and native Back/Forward history.
+            <strong>Modern web features:</strong> Open Shadow DOM, nested iframes (even when nested
+            frames also block embedding), <code>&lt;canvas&gt;</code>, hover menus, inner scroll
+            containers, <code>contenteditable</code>, popups, and native Back/Forward history.
           </li>
           <li>
             <strong>Low-RAM server mode:</strong> Server Chromium skips fonts and media while the
-            user&apos;s browser fetches real authenticated assets directly.
+            client fetches real authenticated assets directly through <code>/__bib_asset__</code>.
           </li>
           <li>
-            <strong>Zero lock-in:</strong> Works with React, Vue, Svelte, Angular, or plain HTML on
-            the frontend, and raw <code>node:http</code>, Express, Fastify, or Koa on the backend.
+            <strong>Security hooks built in:</strong> Plug your existing auth into{' '}
+            <code>authorizeUpgrade</code> and enforce SSRF/domain rules with{' '}
+            <code>validateUrl</code>.
           </li>
         </ul>
-        <p style={{ marginTop: 24 }}>
+        <p style={{ marginTop: 28 }}>
           <button type="button" className="btn-primary" onClick={() => onOpenDocs('introduction')}>
             Explore Full Documentation
           </button>{' '}
