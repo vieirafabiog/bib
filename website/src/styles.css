@@ -198,23 +198,69 @@ pre code {
 }
 
 .hero {
-  max-width: 680px;
+  max-width: 100%;
 }
 
 .hero h1 {
-  margin: 0 0 18px;
-  font-size: clamp(32px, 5vw, 44px);
+  max-width: 720px;
+  margin: 0 0 16px;
+  font-size: clamp(30px, 4.6vw, 42px);
   line-height: 1.15;
   letter-spacing: -0.03em;
   font-weight: 700;
 }
 
 .hero p {
-  margin: 0 0 28px;
-  font-size: 18px;
+  max-width: 680px;
+  margin: 0 0 24px;
+  font-size: 17.5px;
   line-height: 1.6;
   color: var(--text-muted);
 }
+
+.hero p strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.hero-metrics {
+  margin-top: 26px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.hero-metric {
+  padding: 13px 15px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hero-metric:last-child {
+  border-right: none;
+}
+
+.hm-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.hm-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.txt-blue { color: var(--blue); }
+.txt-violet { color: var(--violet); }
+.txt-amber { color: var(--amber); }
 
 .hero-actions {
   display: flex;
@@ -1554,6 +1600,23 @@ td:first-child {
 
   .home-container {
     padding: 36px 16px 64px;
+  }
+
+  .hero-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .hero-metric {
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .hero-metric:nth-child(2n) {
+    border-right: none;
+  }
+
+  .hero-metric:nth-last-child(-n + 2) {
+    border-bottom: none;
   }
 
   .steps-grid,

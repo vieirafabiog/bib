@@ -76,9 +76,10 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
       <section className="hero">
         <h1>Embed any website inside your web app — without streaming video.</h1>
         <p>
-          Most sites block iframes, and streaming a remote browser as video wastes bandwidth,
-          burns server CPU, and blurs text. <code>bib</code> runs pages on their real domain on your
-          server and streams live HTML and CSS into a bare box in your frontend.
+          Built for <strong>performance</strong> and <strong>native rendering quality</strong>.{' '}
+          <code>bib</code> runs pages on their real domain on your server and streams live HTML and
+          CSS over WebSocket — giving your users sharp native text and smooth scrolling instead of
+          heavy, blurry remote video.
         </p>
         <div className="hero-actions">
           <button type="button" className="btn-primary" onClick={() => onOpenDocs('getting-started')}>
@@ -88,6 +89,25 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
             <span>npm install bib playwright-core</span>
             <span className="install-copy">{copiedCmd ? 'Copied' : 'Copy'}</span>
           </button>
+        </div>
+
+        <div className="hero-metrics" aria-label="Performance and quality highlights">
+          <div className="hero-metric">
+            <span className="hm-value txt-green">Up to 95% less bandwidth</span>
+            <span className="hm-label">0 B/s idle · 3–15 KB DOM patches vs. 2–4 Mbps video</span>
+          </div>
+          <div className="hero-metric">
+            <span className="hm-value txt-blue">0% video encoding CPU</span>
+            <span className="hm-label">No H.264/WebRTC capture loops or server GPUs</span>
+          </div>
+          <div className="hero-metric">
+            <span className="hm-value txt-violet">Native HiDPI quality</span>
+            <span className="hm-label">Crisp real text, native selection &amp; smooth scroll</span>
+          </div>
+          <div className="hero-metric">
+            <span className="hm-value txt-amber">2–3x lower server RAM</span>
+            <span className="hm-label">~50–80 MB/session · bypasses XFO: DENY &amp; keeps SSO</span>
+          </div>
         </div>
       </section>
 

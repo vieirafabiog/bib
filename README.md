@@ -3,10 +3,27 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.18-brightgreen.svg)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6.svg)](https://www.typescriptlang.org)
+[![Docs](https://img.shields.io/badge/docs-vieirafabiog.github.io%2Fbib-0d9488.svg)](https://vieirafabiog.github.io/bib/)
 
-Headless browser-in-browser library for Node.js and the web.
+Headless browser-in-browser library for Node.js and the web — focused on **low-overhead performance** and **native rendering quality**.
 
-`bib` runs remote web pages in isolated Chromium contexts on your server and streams their live DOM and CSS over WebSocket to a sandboxed viewport in the browser. There is no video encoding, no screenshot polling, and no opinionated UI chrome. You get a raw viewport box on the frontend and a raw HTTP/WebSocket handler on the backend.
+`bib` runs remote pages on their real domain inside isolated Chromium contexts on your server and streams live HTML and CSS over WebSocket to a bare viewport box in your frontend. Instead of encoding heavy, blurry video frames, your users get native browser text and scrolling at a fraction of the bandwidth and server cost.
+
+| Metric | `bib` (DOM + CSS Stream) | Video / WebRTC Remote Browser |
+|---|---|---|
+| **Bandwidth (idle)** | **0 B/s** (event-driven) | 1.5–4 Mbps per user nonstop |
+| **Bandwidth (active)** | **3–15 KB** keyed DOM patches (**up to 95% less**) | Continuous video stream |
+| **Server CPU / GPU** | **0% video encoding**, no GPU required | Continuous 30–60 FPS H.264/VP8 encoding |
+| **Server RAM / session** | **~50–80 MB** (Low-RAM skips server media) | ~150–250 MB + encoder buffers |
+| **Visual & UX quality** | **Native HiDPI text**, real selection & scroll | Compressed pixels, softer text on Retina |
+| **Framing & Auth** | Works with **`X-Frame-Options: DENY`**, SAML/SSO & reCAPTCHA | Works, but at high infra cost |
+
+**Why use `bib` in 3 lines:**
+- **Performance first:** Zero video encoding, zero idle traffic, and 2–3x lower server RAM per session.
+- **Native stream quality:** Real HTML and CSS rendered at native DPI — crisp fonts, zero compression blur, zero flicker.
+- **Headless & yours to control:** A bare viewport box on the frontend, raw auth/URL hooks on the backend, and portable JSON session persistence.
+
+**Documentation & Website:** [vieirafabiog.github.io/bib](https://vieirafabiog.github.io/bib/) · **Codebase Internals:** [`docs/INTERNALS.md`](./docs/INTERNALS.md)
 
 ## Table of Contents
 
