@@ -1,0 +1,226 @@
+import type { PortableUserContext } from './context.js';
+
+/**
+ * Wire protocol version negotiated during the initial WebSocket handshake.
+ */
+export const BIB_PROTOCOL_VERSION = 1 as const;
+
+/**
+ * Lifecycle state of a `bib` client connection.
+ */
+export type BibConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'ready'
+  | 'reconnecting'
+  | 'closed'
+  | 'error';
+
+export type BibLogLevel = 'info' | 'warn' | 'error';
+
+/**
+ * A single active stylesheet extracted from the server page's CSSOM.
+ *
+ * Sending stylesheets as a keyed list (rather than a single concatenated `<head>`
+ * string) lets the client reconcile `<style>` and `<link>` nodes incrementally
+ * without tearing down unchanged stylesheets or causing FOUC.
+ */
+export interface SerializedStyleEntry {
+  /** Stable key used to match existing `<head>` elements across snapshots. */
+  key: string;
+  /** Inline CSS rules (`style`) or a proxied external stylesheet URL (`link`). */
+  kind: 'style' | 'link';
+  /** CSS text (for `style`) or rewritten asset URL (for `link`). */
+  content: string;
+  /** Optional CSS media query list from the original stylesheet. */
+  media?: string;
+}
+
+/**
+ * Per-snapshot telemetry emitted by the server and tracked by the client.
+ */
+export interface BibStreamStats {
+  bytes: number;
+  nodeCount: number;
+  serializeMs: number;
+  updates: number;
+  mediaBlockedCount: number;
+}
+
+/**
+ * Notification emitted when the remote page triggers a browser file download.
+ */
+export interface BibDownloadEvent {
+  filename: string;
+  url: string;
+}
+
+/**
+ * Messages pushed from the Node.js `bib/server` engine to a connected client.
+ */
+export type ServerToClientMessage =
+  | {
+      type: 'ready';
+      protocolVersion: number;
+      sessionId: string;
+      /** `true` when the client reattached to an existing live session within its grace window. */
+      resumed: boolean;
+      url?: string;
+      canGoBack: boolean;
+      canGoForward: boolean;
+      blockServerMedia: boolean;
+    }
+  | {
+      type: 'navigating';
+      url: string;
+    }
+  | {
+      type: 'snapshot';
+      /** `true` only when the top-level document URL changed since the last sent snapshot. */
+      isNavigation: boolean;
+      url: string;
+      title: string;
+      canGoBack: boolean;
+      canGoForward: boolean;
+      htmlClass: string;
+      htmlStyle: string;
+      bodyClass: string;
+      bodyStyle: string;
+      styles: SerializedStyleEntry[];
+      bodyHtml: string;
+      frameKey: string;
+      nodeCount: number;
+      bytes: number;
+      serializeMs: number;
+      mediaBlockedCount: number;
+    }
+  | {
+      type: 'context_exported';
+      requestId?: string;
+      context: PortableUserContext;
+      cookieCount: number;
+      originCount: number;
+    }
+  | {
+      type: 'context_imported';
+      requestId?: string;
+      ok: boolean;
+      cookieCount: number;
+      originCount: number;
+      url?: string;
+    }
+  | {
+      type: 'pong';
+      ts: number;
+    }
+  | {
+      type: 'download';
+      filename: string;
+      url: string;
+    }
+  | {
+      type: 'log';
+      level: BibLogLevel;
+      message: string;
+    }
+  | {
+      type: 'error';
+      code?: string;
+      message: string;
+    };
+
+/**
+ * Commands and user interaction events sent from a `bib/client` to the server.
+ */
+export type ClientToServerMessage =
+  | { type: 'navigate'; url: string }
+  | { type: 'back' }
+  | { type: 'forward' }
+  | { type: 'reload' }
+  | { type: 'resize'; width: number; height: number }
+  | { type: 'click'; bibId?: string | null; frameKey?: string; x?: number; y?: number }
+  | { type: 'dblclick'; bibId?: string | null; frameKey?: string; x?: number; y?: number }
+  | { type: 'hover'; bibId?: string | null; frameKey?: string; x?: number; y?: number }
+  | { type: 'input'; bibId: string; frameKey?: string; value: string }
+  | {
+      type: 'change';
+      bibId: string;
+      frameKey?: string;
+      value?: string;
+      checked?: boolean;
+      tag?: string;
+    }
+  | { type: 'keydown'; bibId?: string | null; frameKey?: string; key: string; value?: string }
+  | {
+      type: 'scroll';
+      bibId?: string | null;
+      frameKey?: string;
+      scrollTop: number;
+      scrollLeft: number;
+    }
+  | { type: 'export_context'; requestId?: string }
+  | {
+      type: 'import_context';
+      requestId?: string;
+      context: PortableUserContext;
+      navigateToLastUrl?: boolean;
+    }
+  | { type: 'set_options'; blockServerMedia?: boolean }
+  | { type: 'ping'; ts: number }
+  | { type: 'destroy' };
+
+const SERVER_MESSAGE_TYPES = new Set<string>([
+  'ready',
+  'navigating',
+  'snapshot',
+  'context_exported',
+  'context_imported',
+  'pong',
+  'download',
+  'log',
+  'error',
+]);
+
+const CLIENT_MESSAGE_TYPES = new Set<string>([
+  'navigate',
+  'back',
+  'forward',
+  'reload',
+  'resize',
+  'click',
+  'dblclick',
+  'hover',
+  'input',
+  'change',
+  'keydown',
+  'scroll',
+  'export_context',
+  'import_context',
+  'set_options',
+  'ping',
+  'destroy',
+]);
+
+/**
+ * Minimal wire-level type guard for messages arriving from the server.
+ */
+export function isServerMessage(value: unknown): value is ServerToClientMessage {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    SERVER_MESSAGE_TYPES.has((value as { type: string }).type)
+  );
+}
+
+/**
+ * Minimal wire-level type guard for messages arriving from a client.
+ */
+export function isClientMessage(value: unknown): value is ClientToServerMessage {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    CLIENT_MESSAGE_TYPES.has((value as { type: string }).type)
+  );
+}

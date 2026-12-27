@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-unit:
+    name: Build & Unit Tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install library dependencies
+        run: npm ci
+
+      - name: Typecheck library
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build library (ESM + CJS + DTS)
+        run: npm run build
+
+      - name: Install & build documentation website
+        run: |
+          npm --prefix website ci
+          npm run docs:build
+
+  e2e:
+    name: End-to-End Tests (Chromium)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Build library
+        run: npm run build
+
+      - name: Run E2E suite
+        run: npm run test:e2e

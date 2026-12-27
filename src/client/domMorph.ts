@@ -1,0 +1,400 @@
+import type { SerializedStyleEntry } from '../protocol/index.js';
+
+/**
+ * Incrementally reconciles `<head>` stylesheets by their stable `data-bib-sk` keys.
+ *
+ * Unlike replacing `head.innerHTML`, this preserves the exact DOM node identity
+ * of unchanged `<style>` and `<link>` elements so the host browser never drops
+ * and reparses active styles between snapshots (eliminating CSS FOUC).
+ */
+export function reconcileHeadStyles(head: HTMLHeadElement, styles: SerializedStyleEntry[]): void {
+  const doc = head.ownerDocument;
+  const existingByKey = new Map<string, Element>();
+  const existingNodes = Array.from(head.querySelectorAll('[data-bib-sk]'));
+  for (const el of existingNodes) {
+    const key = el.getAttribute('data-bib-sk');
+    if (key) existingByKey.set(key, el);
+  }
+
+  // Disambiguate duplicate stylesheet URLs cleanly without losing cascade order
+  const seenKeys = new Map<string, number>();
+  const resolvedEntries = styles.map((entry) => {
+    const count = seenKeys.get(entry.key) ?? 0;
+    seenKeys.set(entry.key, count + 1);
+    return {
+      ...entry,
+      uniqueKey: count === 0 ? entry.key : `${entry.key}#${count}`,
+    };
+  });
+
+  const nextKeySet = new Set(resolvedEntries.map((e) => e.uniqueKey));
+
+  // Position insertion anchor right after non-style <head> metadata (e.g. <meta>)
+  let anchor: Node | null = head.firstChild;
+  while (anchor && !(anchor.nodeType === 1 && (anchor as Element).hasAttribute('data-bib-sk'))) {
+    anchor = anchor.nextSibling;
+  }
+
+  for (const entry of resolvedEntries) {
+    const expectedTag = entry.kind === 'link' ? 'LINK' : 'STYLE';
+    const existing = existingByKey.get(entry.uniqueKey);
+
+    if (existing && existing.tagName === expectedTag) {
+      if (entry.kind === 'style') {
+        if (existing.textContent !== entry.content) {
+          existing.textContent = entry.content;
+        }
+      } else if (existing.getAttribute('href') !== entry.content) {
+        existing.setAttribute('href', entry.content);
+      }
+
+      if (entry.media) {
+        if (existing.getAttribute('media') !== entry.media) {
+          existing.setAttribute('media', entry.media);
+        }
+      } else if (existing.hasAttribute('media')) {
+        existing.removeAttribute('media');
+      }
+
+      // Advance without moving an already-in-order stylesheet (moving a <link> forces reload)
+      if (anchor === existing) {
+        anchor = existing.nextSibling;
+      }
+    } else {
+      const created = doc.createElement(entry.kind === 'link' ? 'link' : 'style');
+      created.setAttribute('data-bib-sk', entry.uniqueKey);
+      if (entry.media) created.setAttribute('media', entry.media);
+      if (entry.kind === 'link') {
+        created.setAttribute('rel', 'stylesheet');
+        created.setAttribute('href', entry.content);
+      } else {
+        created.textContent = entry.content;
+      }
+      head.insertBefore(created, anchor);
+    }
+  }
+
+  // Remove obsolete stylesheets only after replacements are attached
+  for (const el of existingNodes) {
+    const key = el.getAttribute('data-bib-sk');
+    if (key && !nextKeySet.has(key)) {
+      el.remove();
+    }
+  }
+}
+
+/**
+ * Draws a `<canvas data-bib-canvas-img>` snapshot onto its 2D context only when
+ * the encoded image payload has changed.
+ */
+function hydrateCanvas(canvasEl: Element): void {
+  if (canvasEl.tagName.toLowerCase() !== 'canvas') return;
+  const src = canvasEl.getAttribute('data-bib-canvas-img');
+  if (!src || canvasEl.getAttribute('data-bib-canvas-drawn') === src) return;
+
+  canvasEl.setAttribute('data-bib-canvas-drawn', src);
+  const canvas = canvasEl as HTMLCanvasElement;
+  const img = new Image();
+  img.onload = () => {
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    }
+  };
+  img.src = src;
+}
+
+/**
+ * Hydrates `<template data-bib-shadow="open">` and `<canvas data-bib-canvas-img>`
+ * inside any newly inserted DOM subtree.
+ */
+export function hydrateNewSubtree(root: Node, doc: Document): void {
+  if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+  const container = root as Element | DocumentFragment;
+
+  const templates = Array.from(container.querySelectorAll('template[data-bib-shadow="open"]'));
+  for (const tpl of templates) {
+    const host = tpl.parentElement;
+    if (!host) continue;
+    try {
+      const sr = host.shadowRoot || host.attachShadow({ mode: 'open' });
+      sr.innerHTML = '';
+      sr.appendChild(doc.importNode((tpl as HTMLTemplateElement).content, true));
+      tpl.remove();
+      hydrateNewSubtree(sr, doc);
+    } catch {
+      // Some built-in elements do not support attachShadow
+    }
+  }
+
+  if (root.nodeType === Node.ELEMENT_NODE) {
+    hydrateCanvas(root as Element);
+  }
+  const canvases = container.querySelectorAll('canvas[data-bib-canvas-img]');
+  for (let i = 0; i < canvases.length; i++) {
+    const canvas = canvases[i];
+    if (canvas) hydrateCanvas(canvas);
+  }
+}
+
+function getDeepActiveElement(doc: Document): Element | null {
+  let active: Element | null = doc.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
+function nodeContainsActive(node: Node, activeEl: Element | null): boolean {
+  if (!activeEl) return false;
+  if (node === activeEl || node.contains(activeEl)) return true;
+
+  // Walk up through open ShadowRoot boundaries to detect focused elements inside web components
+  let cur: Node | null = activeEl;
+  while (cur) {
+    const root: Node = cur.getRootNode();
+    if (root && 'host' in root && (root as ShadowRoot).host) {
+      const host: Element = (root as ShadowRoot).host;
+      if (host === node || node.contains(host)) return true;
+      cur = host;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function findDirectShadowTemplate(el: Element): HTMLTemplateElement | null {
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    if (
+      child &&
+      child.nodeType === Node.ELEMENT_NODE &&
+      (child as Element).tagName === 'TEMPLATE' &&
+      (child as Element).getAttribute('data-bib-shadow') === 'open'
+    ) {
+      return child as HTMLTemplateElement;
+    }
+  }
+  return null;
+}
+
+function getNodeKey(node: Node): string | null {
+  if (node.nodeType !== Node.ELEMENT_NODE) return null;
+  return (node as Element).getAttribute('data-bib-id');
+}
+
+/**
+ * Reconciles `parent`'s children against `incomingParent` using persistent
+ * `data-bib-id` keys from the server serializer.
+ *
+ * Preserves exact DOM object identity across sibling insertions and deletions
+ * so images do not flicker, iframes do not reload, and focused inputs keep
+ * both focus and cursor position while the rest of the page updates live.
+ */
+export function morphChildren(
+  parent: ParentNode,
+  incomingParent: ParentNode,
+  doc: Document,
+  activeEl: Element | null = getDeepActiveElement(doc)
+): void {
+  const incomingList = Array.from(incomingParent.childNodes).filter((n) => {
+    // Declarative shadow templates are reconciled into `host.shadowRoot`, not light DOM
+    if (
+      n.nodeType === Node.ELEMENT_NODE &&
+      (n as Element).tagName === 'TEMPLATE' &&
+      (n as Element).getAttribute('data-bib-shadow') === 'open'
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const incomingKeySet = new Set<string>();
+  for (const node of incomingList) {
+    const key = getNodeKey(node);
+    if (key) incomingKeySet.add(key);
+  }
+
+  const oldKeyed = new Map<string, Element>();
+  for (let i = 0; i < parent.childNodes.length; i++) {
+    const child = parent.childNodes[i];
+    if (!child) continue;
+    const key = getNodeKey(child);
+    if (key && !oldKeyed.has(key)) {
+      oldKeyed.set(key, child as Element);
+    }
+  }
+
+  const usedNodes = new Set<Node>();
+  let cursor: ChildNode | null = parent.firstChild;
+
+  for (const incoming of incomingList) {
+    // Remove obsolete keyed cursor nodes before matching so surviving siblings
+    // below them stay in place instead of being moved (moving blurs focused elements).
+    while (cursor) {
+      const ck = getNodeKey(cursor);
+      if (ck && !incomingKeySet.has(ck) && !usedNodes.has(cursor)) {
+        const dead = cursor;
+        cursor = cursor.nextSibling;
+        dead.parentNode?.removeChild(dead);
+      } else {
+        break;
+      }
+    }
+
+    const inKey = getNodeKey(incoming);
+
+    if (inKey && oldKeyed.has(inKey)) {
+      const matched = oldKeyed.get(inKey)!;
+      oldKeyed.delete(inKey);
+      usedNodes.add(matched);
+
+      if (matched === cursor) {
+        cursor = cursor.nextSibling;
+      } else if (!nodeContainsActive(matched, activeEl)) {
+        parent.insertBefore(matched, cursor);
+      }
+      morphNode(matched, incoming, doc, activeEl);
+      continue;
+    }
+
+    if (cursor && !usedNodes.has(cursor) && cursor.nodeType === incoming.nodeType) {
+      const cursorKey = getNodeKey(cursor);
+      const cursorReserved = Boolean(cursorKey && incomingKeySet.has(cursorKey));
+      const sameTag =
+        cursor.nodeType !== Node.ELEMENT_NODE ||
+        (cursor as Element).tagName === (incoming as Element).tagName;
+
+      if (!cursorReserved && sameTag) {
+        const target = cursor;
+        cursor = cursor.nextSibling;
+        usedNodes.add(target);
+        morphNode(target, incoming, doc, activeEl);
+        continue;
+      }
+    }
+
+    const imported = doc.importNode(incoming, true);
+    parent.insertBefore(imported, cursor);
+    usedNodes.add(imported);
+    hydrateNewSubtree(imported, doc);
+  }
+
+  // Remove any remaining unmatched nodes
+  for (const child of Array.from(parent.childNodes)) {
+    if (!usedNodes.has(child)) {
+      child.parentNode?.removeChild(child);
+    }
+  }
+}
+
+/**
+ * Incrementally patches an existing DOM node in place to match `incoming`.
+ */
+export function morphNode(
+  existing: Node,
+  incoming: Node,
+  doc: Document,
+  activeEl: Element | null = getDeepActiveElement(doc)
+): void {
+  if (existing.nodeType !== incoming.nodeType) {
+    const imported = doc.importNode(incoming, true);
+    existing.parentNode?.replaceChild(imported, existing);
+    hydrateNewSubtree(imported, doc);
+    return;
+  }
+
+  if (existing.nodeType === Node.TEXT_NODE || existing.nodeType === Node.COMMENT_NODE) {
+    if (existing.nodeValue !== incoming.nodeValue) {
+      existing.nodeValue = incoming.nodeValue;
+    }
+    return;
+  }
+
+  if (existing.nodeType !== Node.ELEMENT_NODE) return;
+
+  const oldEl = existing as Element;
+  const newEl = incoming as Element;
+
+  if (oldEl.tagName !== newEl.tagName || oldEl.namespaceURI !== newEl.namespaceURI) {
+    const imported = doc.importNode(newEl, true);
+    oldEl.parentNode?.replaceChild(imported, oldEl);
+    hydrateNewSubtree(imported, doc);
+    return;
+  }
+
+  const tagLower = oldEl.tagName.toLowerCase();
+  const isFocusedEditable =
+    oldEl === activeEl &&
+    (tagLower === 'input' ||
+      tagLower === 'textarea' ||
+      oldEl.getAttribute('contenteditable') === 'true');
+
+  // Patch attributes without touching unchanged ones
+  const newAttrs = newEl.attributes;
+  for (let i = 0; i < newAttrs.length; i++) {
+    const attr = newAttrs[i];
+    if (!attr) continue;
+    if (isFocusedEditable && attr.name === 'value') continue;
+    if (oldEl.getAttribute(attr.name) !== attr.value) {
+      oldEl.setAttribute(attr.name, attr.value);
+    }
+  }
+  for (const attr of Array.from(oldEl.attributes)) {
+    if (attr.name === 'data-bib-canvas-drawn') continue;
+    if (!newEl.hasAttribute(attr.name)) {
+      oldEl.removeAttribute(attr.name);
+    }
+  }
+
+  if (tagLower === 'input') {
+    const inp = oldEl as HTMLInputElement;
+    if (inp.type === 'checkbox' || inp.type === 'radio') {
+      const nextChecked = newEl.hasAttribute('checked');
+      if (inp.checked !== nextChecked) inp.checked = nextChecked;
+    } else if (!isFocusedEditable) {
+      const nextVal = newEl.getAttribute('value') ?? '';
+      if (inp.value !== nextVal) inp.value = nextVal;
+    }
+    return;
+  }
+
+  if (tagLower === 'textarea') {
+    if (!isFocusedEditable) {
+      const nextVal = newEl.textContent ?? '';
+      if ((oldEl as HTMLTextAreaElement).value !== nextVal) {
+        (oldEl as HTMLTextAreaElement).value = nextVal;
+      }
+    }
+    return;
+  }
+
+  if (tagLower === 'canvas') {
+    hydrateCanvas(oldEl);
+    return;
+  }
+
+  // Nested <iframe> updates are handled solely via their `srcdoc` attribute diff
+  if (tagLower === 'iframe' || isFocusedEditable) return;
+
+  const shadowTpl = findDirectShadowTemplate(newEl);
+  if (shadowTpl) {
+    try {
+      const sr = oldEl.shadowRoot || oldEl.attachShadow({ mode: 'open' });
+      morphChildren(sr, shadowTpl.content, doc, activeEl);
+    } catch {
+      // Ignore elements that disallow shadow roots
+    }
+  }
+
+  morphChildren(oldEl, newEl, doc, activeEl);
+
+  if (tagLower === 'select' && oldEl !== activeEl) {
+    const selVal = newEl.getAttribute('data-bib-selected');
+    if (selVal !== null && (oldEl as HTMLSelectElement).value !== selVal) {
+      (oldEl as HTMLSelectElement).value = selVal;
+    }
+  }
+}

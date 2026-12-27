@@ -1,0 +1,809 @@
+import {
+  isServerMessage,
+  type BibConnectionStatus,
+  type BibDownloadEvent,
+  type BibLogLevel,
+  type BibStreamStats,
+  type ClientToServerMessage,
+  type PortableUserContext,
+  type ServerToClientMessage,
+} from '../protocol/index.js';
+import { morphChildren, reconcileHeadStyles } from './domMorph.js';
+import { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';
+
+const SHELL_SRCDOC = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+</head>
+<body></body>
+</html>`;
+
+export interface BibClientOptions {
+  /**
+   * WebSocket path or full `ws://` / `wss://` URL pointing to `bib/server`.
+   * Relative paths (default `'/__bib_ws__'`) resolve against `window.location`.
+   */
+  endpoint?: string;
+  /** Optional URL navigated automatically once the initial session is ready. */
+  initialUrl?: string;
+  /** Optional saved `PortableUserContext` imported immediately on first fresh connect. */
+  initialContext?: PortableUserContext;
+  /** Optional existing session ID to attach or resume on initial connect. */
+  sessionId?: string;
+  /** Initial server media-blocking preference (defaults to server setting). */
+  blockServerMedia?: boolean;
+  /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
+  autoReconnect?: boolean;
+  /** Base backoff delay (in ms) before the first reconnect attempt. Defaults to `400`. */
+  reconnectBaseDelayMs?: number;
+  /** Maximum backoff delay (in ms) between reconnect attempts. Defaults to `8_000`. */
+  reconnectMaxDelayMs?: number;
+  /** Heartbeat ping interval in ms (`0` disables heartbeats). Defaults to `15_000`. */
+  heartbeatIntervalMs?: number;
+  /** Maximum wait (in ms) for a pong before treating the socket as dead. Defaults to `10_000`. */
+  heartbeatTimeoutMs?: number;
+  /** Optional custom `WebSocket` constructor (useful in tests or custom runtimes). */
+  WebSocket?: typeof WebSocket;
+}
+
+export interface BibImportContextOptions {
+  /** Navigate to `context.lastUrl` automatically after import. Defaults to `true`. */
+  navigateToLastUrl?: boolean;
+  /**
+   * When `true`, destroys the current server session and boots a brand-new
+   * isolated `BrowserContext` before importing `context`. Defaults to `false`.
+   */
+  freshSession?: boolean;
+  /** Timeout in ms before the returned promise resolves to `false`. Defaults to `15_000`. */
+  timeoutMs?: number;
+}
+
+export interface BibClientEventMap {
+  status: { status: BibConnectionStatus; attempt?: number };
+  ready: { sessionId: string; resumed: boolean; url?: string };
+  navigate: { url: string };
+  load: { url: string; title: string; isNavigation: boolean };
+  history: { canGoBack: boolean; canGoForward: boolean };
+  stats: BibStreamStats;
+  download: BibDownloadEvent;
+  context: {
+    action: 'exported' | 'imported';
+    cookieCount: number;
+    originCount: number;
+    context?: PortableUserContext;
+    ok?: boolean;
+  };
+  log: { level: BibLogLevel; message: string };
+  error: { code?: string; message: string };
+}
+
+type Listener<T> = (payload: T) => void;
+
+function resolveWsUrl(endpoint: string, sessionId: string): string {
+  let base: string;
+  if (endpoint.startsWith('ws://') || endpoint.startsWith('wss://')) {
+    base = endpoint;
+  } else {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+    base = `${proto}//${window.location.host}${path}`;
+  }
+  if (!sessionId) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}sid=${encodeURIComponent(sessionId)}`;
+}
+
+/**
+ * Headless, framework-agnostic browser client for `bib`.
+ *
+ * `BibClient` mounts a single bare sandboxed mirror `<iframe>` inside any
+ * consumer-supplied `HTMLElement` — with zero built-in toolbars, chrome, or
+ * labels — and manages the WebSocket connection, zero-flicker DOM/CSS morphing,
+ * user interaction forwarding, automatic reconnection, and context export/import.
+ */
+export class BibClient {
+  private readonly options: Required<
+    Pick<
+      BibClientOptions,
+      | 'endpoint'
+      | 'autoReconnect'
+      | 'reconnectBaseDelayMs'
+      | 'reconnectMaxDelayMs'
+      | 'heartbeatIntervalMs'
+      | 'heartbeatTimeoutMs'
+    >
+  > &
+    BibClientOptions;
+
+  private readonly listeners = new Map<keyof BibClientEventMap, Set<Listener<unknown>>>();
+  private readonly exportResolvers = new Map<string, (ctx: PortableUserContext | null) => void>();
+  private readonly importResolvers = new Map<string, (ok: boolean) => void>();
+
+  private container: HTMLElement | null = null;
+  private iframe: HTMLIFrameElement | null = null;
+  private bridge: MirrorEventBridgeHandle | null = null;
+  private bridgeDoc: Document | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private nestedMessageListener: ((ev: MessageEvent) => void) | null = null;
+
+  private ws: WebSocket | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+
+  private destroyed = false;
+  private manualDisconnect = false;
+  private hadConnectedOnce = false;
+  private pendingUrl: string | undefined;
+  private pendingImport: {
+    context: PortableUserContext;
+    navigateToLastUrl: boolean;
+    resolve?: (ok: boolean) => void;
+    timeoutMs: number;
+  } | null = null;
+
+  private _status: BibConnectionStatus = 'idle';
+  private _sessionId = '';
+  private _url = '';
+  private _title = '';
+  private _canGoBack = false;
+  private _canGoForward = false;
+  private _resumedCount = 0;
+  private _stats: BibStreamStats = {
+    bytes: 0,
+    nodeCount: 0,
+    serializeMs: 0,
+    updates: 0,
+    mediaBlockedCount: 0,
+  };
+
+  constructor(options: BibClientOptions = {}) {
+    this.options = {
+      endpoint: '/__bib_ws__',
+      autoReconnect: true,
+      reconnectBaseDelayMs: 400,
+      reconnectMaxDelayMs: 8_000,
+      heartbeatIntervalMs: 15_000,
+      heartbeatTimeoutMs: 10_000,
+      ...options,
+    };
+    this._sessionId = options.sessionId ?? '';
+    this.pendingUrl = options.initialUrl;
+    if (options.initialContext) {
+      this.pendingImport = {
+        context: options.initialContext,
+        navigateToLastUrl: !options.initialUrl,
+        timeoutMs: 15_000,
+      };
+    }
+  }
+
+  get status(): BibConnectionStatus {
+    return this._status;
+  }
+  get sessionId(): string {
+    return this._sessionId;
+  }
+  get url(): string {
+    return this._url;
+  }
+  get title(): string {
+    return this._title;
+  }
+  get canGoBack(): boolean {
+    return this._canGoBack;
+  }
+  get canGoForward(): boolean {
+    return this._canGoForward;
+  }
+  get resumedCount(): number {
+    return this._resumedCount;
+  }
+  get stats(): BibStreamStats {
+    return { ...this._stats };
+  }
+
+  /**
+   * Subscribes to a typed client event and returns an unsubscribe callback.
+   */
+  on<K extends keyof BibClientEventMap>(event: K, listener: Listener<BibClientEventMap[K]>): () => void {
+    let bucket = this.listeners.get(event);
+    if (!bucket) {
+      bucket = new Set();
+      this.listeners.set(event, bucket);
+    }
+    bucket.add(listener as Listener<unknown>);
+    return () => {
+      bucket?.delete(listener as Listener<unknown>);
+    };
+  }
+
+  /**
+   * Mounts a bare sandboxed viewport `<iframe>` inside `container` and opens
+   * the WebSocket connection to `bib/server`.
+   */
+  mount(container: HTMLElement): this {
+    if (this.destroyed) {
+      throw new Error('Cannot mount a destroyed BibClient instance.');
+    }
+    if (this.container === container && this.iframe) {
+      return this;
+    }
+
+    this.unmountDom();
+    this.container = container;
+
+    const iframe = container.ownerDocument.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+    iframe.style.width = '100%';
+    iframe.style.height = '100%';
+    iframe.style.border = '0';
+    iframe.style.display = 'block';
+    iframe.srcdoc = SHELL_SRCDOC;
+    iframe.addEventListener('load', () => this.ensureBridgeAttached());
+    container.appendChild(iframe);
+    this.iframe = iframe;
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const rect = entries[0]?.contentRect;
+        if (!rect || rect.width < 100 || rect.height < 100) return;
+        if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
+        this.resizeTimer = setTimeout(() => {
+          this.resizeTimer = null;
+          this.resize(rect.width, rect.height);
+        }, 200);
+      });
+      this.resizeObserver.observe(iframe);
+    }
+
+    // Relay events posted from nested child `<iframe srcdoc>` frames
+    this.nestedMessageListener = (ev: MessageEvent) => {
+      const data = ev.data as { __bib_dom_ev?: boolean; frameKey?: string; payload?: Record<string, unknown> } | null;
+      if (!data || !data.__bib_dom_ev || !data.payload) return;
+      this.send({
+        ...(data.payload as ClientToServerMessage),
+        frameKey: data.frameKey,
+      } as ClientToServerMessage);
+    };
+    window.addEventListener('message', this.nestedMessageListener);
+
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+      this.connect(this._sessionId);
+    }
+
+    return this;
+  }
+
+  /**
+   * Detaches the viewport `<iframe>` and DOM listeners without closing the
+   * underlying server session (call `destroy()` to terminate the session).
+   */
+  unmount(): void {
+    this.unmountDom();
+  }
+
+  /**
+   * Opens (or re-opens) the WebSocket connection, optionally attaching to a
+   * specific server `sessionId`.
+   */
+  connect(sessionId?: string): void {
+    if (this.destroyed) return;
+    this.manualDisconnect = false;
+    this.clearTimers();
+
+    if (sessionId !== undefined) {
+      this._sessionId = sessionId;
+    }
+
+    const prev = this.ws;
+    if (prev && (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)) {
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      prev.close();
+    }
+
+    const WsCtor = this.options.WebSocket ?? globalThis.WebSocket;
+    const targetUrl = resolveWsUrl(this.options.endpoint, this._sessionId);
+    this.setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting', this.reconnectAttempt || undefined);
+
+    const ws = new WsCtor(targetUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.destroyed || this.ws !== ws) return;
+      this.startHeartbeat(ws);
+    };
+
+    ws.onmessage = (ev) => {
+      if (this.destroyed || this.ws !== ws) return;
+      try {
+        const parsed: unknown = JSON.parse(String(ev.data));
+        if (isServerMessage(parsed)) {
+          this.handleServerMessage(ws, parsed);
+        }
+      } catch {
+        // Ignore non-JSON frames
+      }
+    };
+
+    ws.onerror = () => {
+      // Let onclose drive exponential backoff reconnection cleanly
+    };
+
+    ws.onclose = () => {
+      this.clearHeartbeat();
+      if (this.destroyed || this.ws !== ws) return;
+
+      if (this.manualDisconnect || !this.options.autoReconnect) {
+        this.setStatus('closed');
+        return;
+      }
+
+      this.reconnectAttempt += 1;
+      const delay = Math.min(
+        this.options.reconnectMaxDelayMs,
+        this.options.reconnectBaseDelayMs * Math.pow(2, this.reconnectAttempt - 1)
+      );
+      this.setStatus('reconnecting', this.reconnectAttempt);
+      this.emit('log', {
+        level: 'warn',
+        message: `WebSocket disconnected; reconnecting in ${delay}ms (attempt #${this.reconnectAttempt}).`,
+      });
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect(this._sessionId);
+      }, delay);
+    };
+  }
+
+  /**
+   * Closes the active WebSocket connection.
+   *
+   * Pass `{ keepSessionAlive: true }` (default) to drop only the transport
+   * while leaving the server `BrowserContext` alive inside its grace window
+   * (useful for testing reconnection or pausing a background view).
+   */
+  disconnect(options: { keepSessionAlive?: boolean; autoReconnect?: boolean } = {}): void {
+    const keepAlive = options.keepSessionAlive ?? true;
+    this.manualDisconnect = !(options.autoReconnect ?? false);
+    this.clearTimers();
+
+    const ws = this.ws;
+    if (!ws) return;
+
+    if (!keepAlive && ws.readyState === WebSocket.OPEN) {
+      this.send({ type: 'destroy' });
+    }
+    ws.close();
+  }
+
+  navigate(url: string): void {
+    this.bridge?.flushPendingInput();
+    this.pendingUrl = url;
+    if (!this.send({ type: 'navigate', url })) {
+      // Queued in `pendingUrl`; will navigate automatically once `ready` arrives
+    }
+  }
+
+  back(): void {
+    this.bridge?.flushPendingInput();
+    this.send({ type: 'back' });
+  }
+
+  forward(): void {
+    this.bridge?.flushPendingInput();
+    this.send({ type: 'forward' });
+  }
+
+  reload(): void {
+    this.bridge?.flushPendingInput();
+    this.send({ type: 'reload' });
+  }
+
+  resize(width: number, height: number): void {
+    this.send({ type: 'resize', width, height });
+  }
+
+  setOptions(options: { blockServerMedia?: boolean }): void {
+    this.send({ type: 'set_options', ...options });
+  }
+
+  /**
+   * Exports the live session's full `PortableUserContext` (cookies including
+   * `HttpOnly`, `localStorage`, `sessionStorage`, and `lastUrl`).
+   */
+  exportContext(timeoutMs = 10_000): Promise<PortableUserContext | null> {
+    return new Promise((resolve) => {
+      const reqId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      this.exportResolvers.set(reqId, resolve);
+
+      if (!this.send({ type: 'export_context', requestId: reqId })) {
+        this.exportResolvers.delete(reqId);
+        resolve(null);
+        return;
+      }
+
+      setTimeout(() => {
+        if (this.exportResolvers.has(reqId)) {
+          this.exportResolvers.delete(reqId);
+          resolve(null);
+        }
+      }, timeoutMs);
+    });
+  }
+
+  /**
+   * Restores a `PortableUserContext` into the server browser session.
+   *
+   * Set `options.freshSession = true` to destroy the current session first and
+   * import the context into a brand-new isolated `BrowserContext`.
+   */
+  importContext(
+    context: PortableUserContext,
+    options: BibImportContextOptions = {}
+  ): Promise<boolean> {
+    const navigateToLastUrl = options.navigateToLastUrl ?? true;
+    const timeoutMs = options.timeoutMs ?? 15_000;
+
+    if (options.freshSession) {
+      return new Promise((resolve) => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.send({ type: 'destroy' });
+        }
+        this._sessionId = '';
+        this.pendingImport = { context, navigateToLastUrl, resolve, timeoutMs };
+        this.connect('');
+      });
+    }
+
+    return new Promise((resolve) => {
+      const reqId = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      this.importResolvers.set(reqId, resolve);
+
+      const sent = this.send({
+        type: 'import_context',
+        requestId: reqId,
+        context,
+        navigateToLastUrl,
+      });
+
+      if (!sent) {
+        this.importResolvers.delete(reqId);
+        resolve(false);
+        return;
+      }
+
+      setTimeout(() => {
+        if (this.importResolvers.has(reqId)) {
+          this.importResolvers.delete(reqId);
+          resolve(false);
+        }
+      }, timeoutMs);
+    });
+  }
+
+  /**
+   * Permanently destroys the client, terminates the remote server session,
+   * removes the viewport `<iframe>`, and clears all timers and listeners.
+   */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.manualDisconnect = true;
+    this.clearTimers();
+
+    const ws = this.ws;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'destroy' }));
+        } catch {
+          // Ignore send errors on teardown
+        }
+      }
+      ws.close();
+      this.ws = null;
+    }
+
+    for (const resolve of this.exportResolvers.values()) resolve(null);
+    for (const resolve of this.importResolvers.values()) resolve(false);
+    this.exportResolvers.clear();
+    this.importResolvers.clear();
+
+    this.unmountDom();
+    this.setStatus('closed');
+    this.listeners.clear();
+  }
+
+  private send(msg: ClientToServerMessage): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  private emit<K extends keyof BibClientEventMap>(event: K, payload: BibClientEventMap[K]): void {
+    const bucket = this.listeners.get(event);
+    if (!bucket) return;
+    for (const fn of Array.from(bucket)) {
+      try {
+        fn(payload);
+      } catch {
+        // Isolate consumer listener errors from client internals
+      }
+    }
+  }
+
+  private setStatus(status: BibConnectionStatus, attempt?: number): void {
+    if (this._status === status && attempt === undefined) return;
+    this._status = status;
+    this.emit('status', attempt !== undefined ? { status, attempt } : { status });
+  }
+
+  private startHeartbeat(ws: WebSocket): void {
+    this.clearHeartbeat();
+    if (this.options.heartbeatIntervalMs <= 0) return;
+
+    this.heartbeatTimer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      if (this.pongTimeout !== null) clearTimeout(this.pongTimeout);
+      this.pongTimeout = setTimeout(() => {
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          this.emit('log', { level: 'warn', message: 'Heartbeat pong timeout; forcing reconnect.' });
+          ws.close();
+        }
+      }, this.options.heartbeatTimeoutMs);
+    }, this.options.heartbeatIntervalMs);
+  }
+
+  private clearHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeout !== null) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeat();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private ensureBridgeAttached(): void {
+    const doc = this.iframe?.contentDocument;
+    const win = this.iframe?.contentWindow;
+    if (!doc || !win || this.bridgeDoc === doc) return;
+
+    this.bridge?.detach();
+    this.bridgeDoc = doc;
+    this.bridge = attachMirrorEventBridge(doc, win, (msg) => {
+      this.send(msg);
+    });
+  }
+
+  private unmountDom(): void {
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
+    if (this.nestedMessageListener) {
+      window.removeEventListener('message', this.nestedMessageListener);
+      this.nestedMessageListener = null;
+    }
+
+    this.bridge?.detach();
+    this.bridge = null;
+    this.bridgeDoc = null;
+
+    if (this.iframe) {
+      this.iframe.remove();
+      this.iframe = null;
+    }
+    this.container = null;
+  }
+
+  private applySnapshot(msg: Extract<ServerToClientMessage, { type: 'snapshot' }>): void {
+    const doc = this.iframe?.contentDocument;
+    const win = this.iframe?.contentWindow;
+    if (!doc || !win || !doc.head || !doc.body) return;
+
+    this.ensureBridgeAttached();
+    reconcileHeadStyles(doc.head, msg.styles);
+
+    if (doc.documentElement.className !== msg.htmlClass) {
+      doc.documentElement.className = msg.htmlClass;
+    }
+    if ((doc.documentElement.getAttribute('style') ?? '') !== msg.htmlStyle) {
+      if (msg.htmlStyle) doc.documentElement.setAttribute('style', msg.htmlStyle);
+      else doc.documentElement.removeAttribute('style');
+    }
+    if (doc.body.className !== msg.bodyClass) {
+      doc.body.className = msg.bodyClass;
+    }
+    if ((doc.body.getAttribute('style') ?? '') !== msg.bodyStyle) {
+      if (msg.bodyStyle) doc.body.setAttribute('style', msg.bodyStyle);
+      else doc.body.removeAttribute('style');
+    }
+
+    const tpl = doc.createElement('template');
+    tpl.innerHTML = msg.bodyHtml;
+    morphChildren(doc.body, tpl.content, doc);
+
+    if (msg.isNavigation) {
+      try {
+        win.scrollTo(0, 0);
+      } catch {
+        // Non-browser test environments (e.g. jsdom) do not implement window.scrollTo
+      }
+    }
+  }
+
+  private handleServerMessage(ws: WebSocket, msg: ServerToClientMessage): void {
+    switch (msg.type) {
+      case 'pong': {
+        if (this.pongTimeout !== null) {
+          clearTimeout(this.pongTimeout);
+          this.pongTimeout = null;
+        }
+        return;
+      }
+
+      case 'ready': {
+        this.reconnectAttempt = 0;
+        this._sessionId = msg.sessionId;
+        this.updateHistory(msg.canGoBack, msg.canGoForward);
+        this.setStatus('ready');
+
+        if (this.iframe) {
+          const rect = this.iframe.getBoundingClientRect();
+          if (rect.width > 100 && rect.height > 100) {
+            ws.send(JSON.stringify({ type: 'resize', width: rect.width, height: rect.height }));
+          }
+        }
+
+        if (typeof this.options.blockServerMedia === 'boolean' && this.options.blockServerMedia !== msg.blockServerMedia) {
+          ws.send(JSON.stringify({ type: 'set_options', blockServerMedia: this.options.blockServerMedia }));
+        }
+
+        if (msg.resumed) {
+          this.hadConnectedOnce = true;
+          this._resumedCount += 1;
+          this.emit('ready', { sessionId: msg.sessionId, resumed: true, url: msg.url });
+          return;
+        }
+
+        const wasReconnectingExpired = this.hadConnectedOnce && !this.pendingImport;
+        this.hadConnectedOnce = true;
+        this.emit('ready', { sessionId: msg.sessionId, resumed: false, url: msg.url });
+
+        if (this.pendingImport) {
+          const { context, navigateToLastUrl, resolve, timeoutMs } = this.pendingImport;
+          this.pendingImport = null;
+          const reqId = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          if (resolve) {
+            this.importResolvers.set(reqId, resolve);
+            setTimeout(() => {
+              if (this.importResolvers.has(reqId)) {
+                this.importResolvers.delete(reqId);
+                resolve(false);
+              }
+            }, timeoutMs);
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'import_context',
+              requestId: reqId,
+              context,
+              navigateToLastUrl,
+            })
+          );
+          if (!navigateToLastUrl && this.pendingUrl) {
+            ws.send(JSON.stringify({ type: 'navigate', url: this.pendingUrl }));
+          }
+          return;
+        }
+
+        // If the server session expired while disconnected, restore the user's last live URL
+        const target = wasReconnectingExpired ? this._url || this.pendingUrl : this.pendingUrl;
+        if (target) {
+          ws.send(JSON.stringify({ type: 'navigate', url: target }));
+        }
+        return;
+      }
+
+      case 'navigating': {
+        this._url = msg.url;
+        this.emit('navigate', { url: msg.url });
+        return;
+      }
+
+      case 'snapshot': {
+        this.applySnapshot(msg);
+        this._url = msg.url;
+        this._title = msg.title;
+        this._stats = {
+          bytes: msg.bytes,
+          nodeCount: msg.nodeCount,
+          serializeMs: msg.serializeMs,
+          updates: this._stats.updates + 1,
+          mediaBlockedCount: msg.mediaBlockedCount,
+        };
+        this.updateHistory(msg.canGoBack, msg.canGoForward);
+        this.emit('stats', this.stats);
+        this.emit('load', { url: msg.url, title: msg.title, isNavigation: msg.isNavigation });
+        return;
+      }
+
+      case 'context_exported': {
+        this.emit('context', {
+          action: 'exported',
+          cookieCount: msg.cookieCount,
+          originCount: msg.originCount,
+          context: msg.context,
+        });
+        if (msg.requestId && this.exportResolvers.has(msg.requestId)) {
+          this.exportResolvers.get(msg.requestId)!(msg.context);
+          this.exportResolvers.delete(msg.requestId);
+        }
+        return;
+      }
+
+      case 'context_imported': {
+        this.emit('context', {
+          action: 'imported',
+          cookieCount: msg.cookieCount,
+          originCount: msg.originCount,
+          ok: msg.ok,
+        });
+        if (msg.requestId && this.importResolvers.has(msg.requestId)) {
+          this.importResolvers.get(msg.requestId)!(msg.ok);
+          this.importResolvers.delete(msg.requestId);
+        }
+        return;
+      }
+
+      case 'download': {
+        this.emit('download', { filename: msg.filename, url: msg.url });
+        return;
+      }
+
+      case 'log': {
+        this.emit('log', { level: msg.level, message: msg.message });
+        return;
+      }
+
+      case 'error': {
+        this.emit('error', { code: msg.code, message: msg.message });
+        return;
+      }
+    }
+  }
+
+  private updateHistory(canGoBack: boolean, canGoForward: boolean): void {
+    if (this._canGoBack === canGoBack && this._canGoForward === canGoForward) return;
+    this._canGoBack = canGoBack;
+    this._canGoForward = canGoForward;
+    this.emit('history', { canGoBack, canGoForward });
+  }
+}

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>bib — Intranet Context Persistence Example</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+      body { display: flex; flex-direction: column; }
+      header { display: flex; gap: 8px; padding: 8px; border-bottom: 1px solid #d1d5db; align-items: center; }
+      input { flex: 1; padding: 6px 10px; }
+      #viewport { flex: 1; min-height: 0; }
+      #status { font-size: 12px; color: #475569; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <input id="url" value="https://example.com/" />
+      <button id="go">Go</button>
+      <button id="save">Save Context on Server</button>
+      <button id="fresh">Start Fresh Session</button>
+      <span id="status">connecting</span>
+    </header>
+    <div id="viewport"></div>
+
+    <script type="module">
+      import { BibClient } from '/bib-client.js';
+
+      const params = new URLSearchParams(window.location.search);
+      const userId = params.get('user') || 'alice';
+
+      const urlInput = document.getElementById('url');
+      const statusEl = document.getElementById('status');
+      const viewport = document.getElementById('viewport');
+
+      let client;
+      function boot() {
+        if (client) client.destroy();
+        client = new BibClient({
+          endpoint: `/__bib_ws__?user=${encodeURIComponent(userId)}`,
+          initialUrl: urlInput.value,
+        });
+        client.on('status', ({ status }) => (statusEl.textContent = `${userId}: ${status}`));
+        client.on('load', ({ url }) => (urlInput.value = url));
+        client.mount(viewport);
+      }
+
+      document.getElementById('go').onclick = () => client.navigate(urlInput.value);
+      document.getElementById('fresh').onclick = () => boot();
+      document.getElementById('save').onclick = async () => {
+        const res = await fetch(
+          `/api/save-context?user=${encodeURIComponent(userId)}&sid=${encodeURIComponent(client.sessionId)}`,
+          { method: 'POST' }
+        );
+        const data = await res.json();
+        statusEl.textContent = data.ok
+          ? `saved (${data.summary.cookieCount} cookies, ${data.summary.localStorageOriginCount} origins)`
+          : data.error;
+      };
+
+      boot();
+    </script>
+  </body>
+</html>

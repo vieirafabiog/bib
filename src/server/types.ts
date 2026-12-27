@@ -1,0 +1,156 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
+import type { PortableUserContext } from '../protocol/index.js';
+
+/**
+ * Minimal structural subset of Node's `http.Server` / `https.Server` accepted
+ * by `server.attach(...)`. Using a structural interface keeps the API working
+ * with Express, Fastify, Koa, Vite, or raw `node:http` without extra types.
+ */
+export interface HttpServerLike {
+  on(event: 'request', listener: (req: IncomingMessage, res: ServerResponse) => void): unknown;
+  on(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): unknown;
+  off?(event: 'request', listener: (req: IncomingMessage, res: ServerResponse) => void): unknown;
+  off?(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): unknown;
+  removeListener?(event: 'request', listener: (req: IncomingMessage, res: ServerResponse) => void): unknown;
+  removeListener?(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): unknown;
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
+  listeners?(event: 'request'): Function[];
+  removeAllListeners?(event: 'request'): unknown;
+}
+
+/**
+ * Result returned by the optional `authorizeUpgrade` hook.
+ * Returning a boolean is shorthand for `{ allowed: boolean }`.
+ */
+export type UpgradeAuthResult =
+  | boolean
+  | {
+      allowed: boolean;
+      /** Optional server-assigned session ID overriding the client query string. */
+      sessionId?: string;
+      /** HTTP status code sent when `allowed` is `false` (defaults to `401`). */
+      statusCode?: number;
+      /** Plain-text reason sent in the rejected HTTP response. */
+      reason?: string;
+    };
+
+export type BibSessionLifecycleEvent =
+  | { type: 'created'; sessionId: string }
+  | { type: 'resumed'; sessionId: string }
+  | { type: 'disconnected'; sessionId: string; graceMs: number }
+  | { type: 'navigated'; sessionId: string; url: string }
+  | { type: 'context_exported'; sessionId: string; cookieCount: number; originCount: number }
+  | { type: 'context_imported'; sessionId: string; cookieCount: number; originCount: number }
+  | { type: 'destroyed'; sessionId: string; reason: 'client' | 'grace_expired' | 'idle' | 'api' | 'shutdown' };
+
+export interface BibServerOptions {
+  /** WebSocket endpoint path. Defaults to `'/__bib_ws__'`. */
+  wsPath?: string;
+  /** Authenticated asset proxy path. Defaults to `'/__bib_asset__'`. */
+  assetPath?: string;
+  /**
+   * Explicit path to a Chrome/Chromium executable.
+   * When omitted, Playwright's bundled Chromium is used first, falling back to
+   * common system Chrome/Chromium paths.
+   */
+  executablePath?: string;
+  /** Additional command-line flags passed to Chromium on launch. */
+  launchArgs?: string[];
+  /** Launch Chromium in headless mode. Defaults to `true`. */
+  headless?: boolean;
+  /** Initial viewport size assigned to new sessions. Defaults to `1280x800`. */
+  defaultViewport?: { width: number; height: number };
+  /** Browser locale sent via Accept-Language and navigator.language. Defaults to `'en-US'`. */
+  locale?: string;
+  /** Custom User-Agent string for remote pages and proxied assets. */
+  userAgent?: string;
+  /**
+   * When `true` (default), server Chromium skips downloading fonts/media and
+   * fulfills image requests with a 68-byte 1x1 transparent PNG. The client
+   * browser fetches the real assets directly via `assetPath`.
+   */
+  blockServerMedia?: boolean;
+  /**
+   * How long (in ms) a disconnected session stays alive waiting for the client
+   * to reconnect with `?sid=<sessionId>`. Defaults to `120_000` (2 minutes).
+   */
+  disconnectGraceMs?: number;
+  /**
+   * Maximum idle time (in ms) before an inactive session is automatically
+   * closed to reclaim memory. Set to `0` to disable. Defaults to `1_800_000` (30 minutes).
+   */
+  idleTimeoutMs?: number;
+  /** Maximum concurrent live `BrowserContext` sessions. Defaults to `50`. */
+  maxSessions?: number;
+  /**
+   * Interval (in ms) for a gentle fallback snapshot check that catches
+   * non-DOM updates such as `<canvas>` animations or child frame changes.
+   * Defaults to `3_000`.
+   */
+  fallbackPollMs?: number;
+  /** Maximum accepted incoming WebSocket message size in bytes. Defaults to `16 MB`. */
+  maxWsPayloadBytes?: number;
+  /**
+   * Optional authentication/authorization gate run before accepting a WebSocket
+   * upgrade. Integrate JWT verification, session cookies, or API keys here.
+   */
+  authorizeUpgrade?: (req: IncomingMessage) => UpgradeAuthResult | Promise<UpgradeAuthResult>;
+  /**
+   * Optional URL policy invoked before navigating or proxying an asset.
+   * Return `false` to block private-network/SSRF targets or enforce an allowlist.
+   */
+  validateUrl?: (url: string, sessionId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional hook returning a saved `PortableUserContext` to pre-hydrate a
+   * brand-new session before its first navigation.
+   */
+  resolveInitialContext?: (
+    req: IncomingMessage,
+    sessionId: string
+  ) => PortableUserContext | null | undefined | Promise<PortableUserContext | null | undefined>;
+  /** Optional observer for session lifecycle events (logging, metrics, auditing). */
+  onSessionEvent?: (event: BibSessionLifecycleEvent) => void;
+}
+
+export interface BibServerStats {
+  activeSessions: number;
+  connectedSessions: number;
+  disconnectedGraceSessions: number;
+  browserConnected: boolean;
+}
+
+export interface BibServer {
+  /** Resolved WebSocket path (e.g. `'/__bib_ws__'`). */
+  readonly wsPath: string;
+  /** Resolved asset proxy path (e.g. `'/__bib_asset__'`). */
+  readonly assetPath: string;
+  /**
+   * Attaches HTTP asset handling and WebSocket upgrade handling to a Node
+   * `http.Server` or `https.Server`. Returns a `detach()` function.
+   */
+  attach(httpServer: HttpServerLike): () => void;
+  /**
+   * Handles incoming HTTP requests for `assetPath`.
+   * Returns `true` if the request matched `assetPath` and was handled, or
+   * `false` so your framework (Express/Fastify/Vite) can pass it to `next()`.
+   */
+  handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
+  /**
+   * Handles HTTP `upgrade` events targeting `wsPath`.
+   * Returns `true` if the upgrade matched `wsPath`, or `false` to leave it for
+   * other WebSocket handlers on the same server.
+   */
+  handleUpgrade(req: IncomingMessage, socket: Duplex): boolean;
+  /**
+   * Programmatically exports the `PortableUserContext` of a live session from
+   * server-side code (for example, to persist it to a database on logout).
+   */
+  exportSessionContext(sessionId: string): Promise<PortableUserContext | null>;
+  /** Immediately terminates a live session and closes its Chromium context. */
+  destroySession(sessionId: string): boolean;
+  /** Returns current session counts and Chromium process connection status. */
+  getStats(): BibServerStats;
+  /** Destroys all active sessions, clears timers, and closes the shared Chromium process. */
+  close(): Promise<void>;
+}

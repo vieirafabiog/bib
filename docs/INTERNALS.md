@@ -1,0 +1,235 @@
+# Codebase Internals
+
+This document explains how `bib` works under the hood, module by module, for
+developers reading the source code, debugging edge cases, or contributing changes.
+
+## Repository Layout
+
+```text
+src/
+├── index.ts                  # Browser-safe root barrel (protocol + client)
+├── protocol/
+│   ├── context.ts            # PortableUserContext schema, validator & serializer
+│   ├── messages.ts           # Typed WS messages & runtime envelope guards
+│   └── index.ts
+├── server/
+│   ├── types.ts              # Public server interfaces & lifecycle hook types
+│   ├── browserPool.ts        # Shared lazy Chromium launcher & cleanup
+│   ├── wsFrame.ts            # Zero-dependency RFC 6455 WS framing + fragmentation
+│   ├── assetProxy.ts         # Authenticated /__bib_asset__ streamer & CSS rewriter
+│   ├── serializer.ts         # Live DOM + CSSOM + Shadow DOM + nested iframe serializer
+│   ├── sessionManager.ts     # Session registry, FIFO queue, MutationObserver, grace window
+│   └── index.ts              # createBibServer() & httpServer.attach() dispatcher
+├── client/
+│   ├── domMorph.ts           # Incremental <head> reconciler + keyed data-bib-id morpher
+│   ├── eventBridge.ts        # Mirror iframe DOM event listeners + pre-action input flush
+│   ├── client.ts             # Headless BibClient, heartbeat, backoff reconnect & context API
+│   └── index.ts
+└── react/
+    ├── useBib.ts             # Headless React hook wrapping BibClient
+    ├── BibViewport.tsx       # Zero-chrome viewport container component + imperative ref
+    └── index.ts
+```
+
+---
+
+## 1. Wire Protocol (`src/protocol/`)
+
+All messages exchanged between `bib/client` and `bib/server` are UTF-8 JSON
+envelopes tagged with a `type` discriminator (`ServerToClientMessage` and
+`ClientToServerMessage`).
+
+- **`context.ts`** defines `PortableUserContext` v1. Its `storageState` field
+  matches Playwright's `context.storageState()` format directly so no lossy
+  conversion is needed on export/import, while `sessionStorageByOrigin` extends
+  it with per-origin `sessionStorage` maps that Playwright's built-in
+  `storageState` does not capture.
+- **`isValidPortableContext()`** performs strict structural validation on every
+  cookie field (`name`, `value`, `domain`, `path`, finite `expires`, `httpOnly`,
+  `secure`, valid `sameSite`), every `localStorage` entry, and every
+  `sessionStorage` entry before handing untrusted JSON to Chromium.
+
+---
+
+## 2. Server Engine (`src/server/`)
+
+### Shared Browser Process, Isolated Contexts (`browserPool.ts`)
+
+Launching a separate Chromium OS process per user would consume ~250–400 MB each.
+Instead, `BrowserPool` lazily launches **one** Chromium process per Node worker
+and deduplicates concurrent `acquire()` calls via `this.launching`. Every user
+session runs inside its own `browser.newContext(...)`, which gives full cookie,
+storage, and cache isolation at roughly ~50–80 MB per active context.
+
+Executable resolution order:
+1. Explicit `options.executablePath`
+2. Playwright's downloaded Chromium (`chromium.executablePath()`)
+3. Well-known system Chrome/Chromium binary paths for Linux, macOS, and Windows
+
+### HTTP & WebSocket Attachment (`index.ts`, `wsFrame.ts`)
+
+`createBibServer().attach(httpServer)` solves a classic Node.js composition
+problem: when attaching to `http.createServer(expressApp)`, Express has already
+registered its `request` listener first and would reply `404` before a newly
+added listener runs. `attach()` snapshots existing `request` listeners, replaces
+them with a thin router that handles `assetPath` directly and delegates all
+other paths to the original listeners, and restores them cleanly on `detach()`.
+
+WebSocket upgrades are handled with a self-contained RFC 6455 implementation in
+`wsFrame.ts` (zero external `ws` dependency):
+- Supports 7-bit, 16-bit, and 64-bit payload lengths.
+- Unmasks client-to-server frames and reassembles multi-frame fragmented text
+  messages (`FIN=0` followed by `CONTINUATION` frames), which browsers emit when
+  sending large `import_context` JSON payloads.
+- Enforces `maxWsPayloadBytes` (default 16 MB) before allocating buffers.
+
+### Live DOM + CSSOM Serialization (`serializer.ts`)
+
+`serializeFrameRecursive()` runs inside the Playwright frame and produces a
+structured snapshot (`styles[]` + `bodyHtml` + root attributes) rather than a
+single monolithic HTML string:
+
+1. **Nested iframes first**: Before evaluating the parent frame, any loaded child
+   frames (up to `maxIframeDepth = 3`) are recursively serialized into standalone
+   HTML documents (`fullDocumentHtml`) with an embedded lightweight bridge script
+   that relays child events via `window.top.postMessage({ __bib_dom_ev: true, frameKey, payload })`.
+2. **Persistent monotonic IDs**: Each frame maintains `window.__bibNextId`. Every
+   element (including elements inside open `shadowRoot`s) receives a `data-bib-id`
+   once (`f0_1`, `f0_2`, ...) and keeps that exact ID across subsequent updates.
+   Because IDs never renumber on DOM insertions, the client morpher can match
+   surviving elements by key.
+3. **Structured stylesheets**: Iterates `document.styleSheets` in exact cascade
+   order followed by `document.adoptedStyleSheets`:
+   - Accessible stylesheets are read via `sheet.cssRules`, rewritten with
+     `assetPath`, and emitted as `{ kind: 'style', key, content }`.
+   - Cross-origin stylesheets that throw `SecurityError` on `sheet.cssRules` are
+     emitted as `{ kind: 'link', key, content: '<assetPath>?sid=...&url=...' }`
+     so the server's `assetProxy.ts` fetches and rewrites nested CSS URLs.
+4. **Sanitized cloning**: Walks `document.body`, preserving HTML vs. SVG/MathML
+   namespaces (`createElement` vs. `createElementNS`), stripping `<script>`,
+   `<noscript>`, CSP `<meta>`, `on*` attributes, `integrity`, `nonce`, and
+   top-level `<style>`/`<link rel="stylesheet">` inside `<body>` (already
+   extracted into `styles[]`).
+5. **Live browser state**: Copies live `.value` / `.checked` / selected
+   `<option>` values into attributes (since DOM attributes do not reflect user
+   edits), serializes open Shadow DOM trees into `<template data-bib-shadow="open">`,
+   and captures bounded `<canvas>` elements as PNG data URLs (`data-bib-canvas-img`).
+
+### Session Lifecycle, FIFO Queue & Real-Time Updates (`sessionManager.ts`)
+
+Each `LiveSession` coordinates four mechanisms:
+
+1. **Event-driven updates (`MutationObserver`)**: `attachPageHooks()` exposes a
+   Node callback `__bibMutationPing` via `page.exposeFunction` and installs a
+   `MutationObserver` via `page.addInitScript`. Mutations touching `data-bib-*`
+   attributes are ignored to prevent serialization feedback loops. Valid changes
+   are debounced (`65ms`) and deduplicated by an MD5 hash of URL + root classes +
+   styles + `bodyHtml`.
+2. **Mid-navigation blank-flash guard**: If a snapshot runs while
+   `document.readyState === 'loading'` and `bodyHtml` is empty (`< 20` chars),
+   `pushSnapshot()` skips sending it so the client keeps rendering the previous
+   page cleanly until `domcontentloaded` / `load` produces real markup.
+3. **Strict FIFO `actionQueue`**: Interactive and storage messages (`navigate`,
+   `click`, `input`, `change`, `keydown`, `back`, `forward`, `reload`,
+   `export_context`, `import_context`) chain onto `session.actionQueue`. This
+   guarantees that rapid `input` followed by `click` or `Enter` always executes
+   in exact arrival order without race conditions. Fast control messages (`ping`,
+   `resize`, `set_options`, `destroy`) bypass the queue.
+4. **Network interception (`context.route`)**:
+   - Enforces `validateUrl` on document navigations.
+   - Resolves `route.request().frame()` inside `try/catch` (Playwright throws if
+     a popup/SW navigation fires before its frame attaches).
+   - Strips `x-frame-options` and `frame-ancestors` on subframe documents so
+     nested XFO/CSP-blocked iframes load inside Chromium.
+   - When `blockServerMedia` is `true`, aborts `font`/`media` requests and
+     fulfills `image` requests with a 68-byte 1x1 transparent PNG (`TINY_PNG`).
+5. **Grace window & idle reaper**: Closing a WebSocket detaches `session.socket`
+   and starts a `disconnectGraceMs` timer (default 120s). If the client
+   reconnects with `?sid=<id>` before expiry, the timer cancels, `resumed: true`
+   is sent, and an immediate snapshot resyncs the client. A background unref'd
+   interval reaps sessions inactive longer than `idleTimeoutMs`.
+
+### Authenticated Asset Proxy (`assetProxy.ts`)
+
+When the client renders `<img src="/__bib_asset__?sid=...&url=...">` or loads a
+proxied font/stylesheet, `handleAssetRequest()`:
+1. Validates the URL (`http:`/`https:` + optional `validateUrl` hook).
+2. Looks up the live session by `sid` and calls `session.context.cookies(target)`
+   to attach matching session cookies plus `Referer: session.lastUrl`.
+3. Streams binary responses directly via `Readable.fromWeb(upstream.body)`
+   (preserving `Range`/`Content-Range`), or rewrites `url(...)` and `@import`
+   references when `Content-Type` is `text/css`.
+4. Marks cookie-authenticated responses `Cache-Control: private, max-age=60` so
+   shared caches never serve one user's private assets to another.
+
+---
+
+## 3. Headless Client (`src/client/`)
+
+### Persistent Mirror Shell (`client.ts`)
+
+`BibClient.mount(container)` inserts a single bare sandboxed `<iframe>` loaded
+once with a static empty `SHELL_SRCDOC`. Because `srcdoc` never changes after
+mount, the top-level mirror `<iframe>` never reloads or flashes white across
+navigations, and the direct DOM event bridge stays attached for the lifetime of
+the mount.
+
+### Incremental `<head>` Reconciliation (`domMorph.ts` — `reconcileHeadStyles`)
+
+Replacing `doc.head.innerHTML` tears down every `<style>` and `<link>` for one
+paint frame, causing visible CSS flickering. Instead, `reconcileHeadStyles()`:
+- Indexes existing `[data-bib-sk]` nodes by key.
+- Updates changed `<style>.textContent` or `<link href>` in place without moving
+  already-ordered nodes (re-inserting a `<link>` forces Chromium to reload it).
+- Inserts new stylesheets before removing obsolete keys so no frame is ever
+  rendered unstyled.
+
+### Keyed DOM Morphing (`domMorph.ts` — `morphChildren` / `morphNode`)
+
+`morphChildren()` reconciles `doc.body` (and any hydrated `shadowRoot`) against
+the parsed incoming `<template>`:
+- Indexes existing element children by their persistent `data-bib-id`.
+- Deletes obsolete keyed nodes ahead of the cursor *before* matching the next
+  surviving sibling — this ensures that deleting a banner above a focused input
+  or `<iframe>` never moves or blurs the surviving element.
+- Protects the deep active element (`getDeepActiveElement`, traversing open
+  Shadow DOM) from having its `.value` overwritten while the user is typing.
+- Hydrates `<template data-bib-shadow="open">` into `el.shadowRoot` and draws
+  `<canvas data-bib-canvas-img>` snapshots only when the data URL changes.
+
+### Mirror Event Bridge (`eventBridge.ts`)
+
+`attachMirrorEventBridge()` listens in the capture phase on the mirror
+`<iframe>`'s `Document` and `Window`:
+- Uses `e.composedPath()` to resolve `data-bib-id` even when the user clicks or
+  types inside an open Shadow DOM web component.
+- Debounces text `input` events (`40ms`) across `<input>`, `<textarea>`, and
+  `contenteditable`, skipping `<select>`, `checkbox`, and `radio` (which are
+  handled deterministically by `change`).
+- Flushes any pending `input` immediately whenever the user switches to a
+  different field or triggers `click`, `dblclick`, `change`, or navigation
+  `keydown` (`Enter`, `Escape`, `Tab`, `ArrowUp`, `ArrowDown`). Together with
+  the server's FIFO `actionQueue`, fast typing followed by clicking "Next" or
+  pressing `Enter` never drops trailing characters.
+
+---
+
+## 4. React Bindings (`src/react/`)
+
+- **`useBib.ts`** instantiates a single `BibClient` per mount, bridges its
+  typed events into React state, stores handler props inside `callbacksRef` so
+  inline functions never cause reconnects or stale closures, exposes a callback
+  `containerRef` that handles conditional rendering cleanly, and calls
+  `client.destroy()` on unmount.
+- **`BibViewport.tsx`** wraps `useBib` into a zero-chrome `<div>` with
+  declarative `url` / `blockServerMedia` prop syncing and an imperative
+  `BibViewportHandle` ref.
+
+---
+
+## 5. End-to-End Verification (`tests/e2e/run.mjs`)
+
+`npm run test:e2e` spins up a self-contained local HTTP server serving the real
+compiled `dist/client/index.js` bundle alongside `dist/server/index.js` and
+launches headless Chrome to verify all 8 end-to-end scenarios deterministically
+without relying on external internet availability.

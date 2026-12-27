@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+website/node_modules/
+website/dist/
+examples/*/node_modules/
+examples/*/dist/
+examples/*/.contexts/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.local

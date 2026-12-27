@@ -1,0 +1,671 @@
+import type { ReactNode } from 'react';
+import { CodeBlock } from '../components/CodeBlock';
+
+export interface DocPageItem {
+  id: string;
+  group: string;
+  title: string;
+  lead: string;
+  keywords: string;
+  render: (repoUrl: string) => ReactNode;
+}
+
+export const DOC_PAGES: DocPageItem[] = [
+  {
+    id: 'introduction',
+    group: 'Overview',
+    title: 'Introduction',
+    lead: 'Embed websites that block iframes without streaming heavy video.',
+    keywords: 'overview why dom css streaming iframe video intranet erp',
+    render: (repoUrl) => (
+      <>
+        <p>
+          If you have tried embedding an external web app or an internal company portal inside
+          another page, you have probably hit the same three problems:
+        </p>
+        <ul>
+          <li>
+            <strong>Iframes get blocked.</strong> Most modern sites send{' '}
+            <code>X-Frame-Options: DENY</code> or{' '}
+            <code>Content-Security-Policy: frame-ancestors &apos;none&apos;</code>.
+          </li>
+          <li>
+            <strong>URL-rewriting proxies break login flows.</strong> Serving a third-party site
+            from your own domain breaks reCAPTCHA site keys, Microsoft Entra ID / SAML redirects,
+            and strict <code>SameSite</code> cookies.
+          </li>
+          <li>
+            <strong>Video streaming is heavy.</strong> Running a remote browser over WebRTC or
+            continuous screenshots burns server CPU and bandwidth, and text looks soft on HiDPI
+            screens.
+          </li>
+        </ul>
+
+        <h2>What bib does differently</h2>
+        <p>
+          <code>bib</code> opens the real website inside an isolated Chromium context on your
+          Node.js server, so the site always runs on its real domain. Whenever the page changes,
+          the server sends structured HTML and CSS over WebSocket to a plain viewport box in your
+          frontend.
+        </p>
+        <p>
+          Your user&apos;s browser renders native HTML, crisp text, and real images — with zero
+          video encoding on the server and zero traffic while the page sits idle.
+        </p>
+
+        <h2>Headless by design</h2>
+        <p>
+          <code>bib</code> does not ship a finished browser app. On the frontend,{' '}
+          <code>&lt;BibViewport /&gt;</code> renders only an empty box that fills its container —
+          no address bar, no labels, no borders. On the backend, <code>createBibServer()</code>{' '}
+          attaches to any Node HTTP server without forcing a specific web framework, login provider,
+          or database.
+        </p>
+
+        <h2>When not to use bib</h2>
+        <p>
+          <code>bib</code> is built for portals, ERPs, dashboards, admin panels, search engines,
+          and everyday web apps. It is not a fit for 60 FPS 3D WebGL games or DRM-protected video
+          services (Widevine / FairPlay), where pixel streaming is required.
+        </p>
+        <div className="callout">
+          Looking for how the serializer, WebSocket framing, and keyed DOM morpher work under the
+          hood? Read{' '}
+          <a href={`${repoUrl}/blob/main/docs/INTERNALS.md`} target="_blank" rel="noreferrer">
+            docs/INTERNALS.md on GitHub
+          </a>
+          .
+        </div>
+      </>
+    ),
+  },
+  {
+    id: 'getting-started',
+    group: 'Overview',
+    title: 'Getting Started',
+    lead: 'Install bib and run your first embedded browser viewport in a couple of minutes.',
+    keywords: 'install npm playwright chromium setup express react quickstart',
+    render: () => (
+      <>
+        <h2>Requirements</h2>
+        <ul>
+          <li>Node.js 18.18 or newer on the server</li>
+          <li>
+            <code>playwright-core</code> plus Chromium (installed via{' '}
+            <code>npx playwright install chromium</code> or an existing Chrome/Chromium binary)
+          </li>
+          <li>Any modern browser on the client (React 18/19 optional)</li>
+        </ul>
+
+        <h2>Install</h2>
+        <p>Install the package along with the optional peer dependencies your side needs:</p>
+        <CodeBlock
+          label="bash"
+          code={`# Full-stack project (Node.js server + React frontend)
+npm install bib playwright-core react react-dom
+npx playwright install chromium
+
+# Frontend-only vanilla JS project (no peer dependencies)
+npm install bib`}
+        />
+
+        <h2>1. Attach to your Node.js server</h2>
+        <p>
+          <code>bib.attach(httpServer)</code> works with raw <code>node:http</code>, Express,
+          Fastify, or Koa. It handles <code>/__bib_ws__</code> for WebSocket streaming and{' '}
+          <code>/__bib_asset__</code> for images, fonts, and stylesheets.
+        </p>
+        <CodeBlock
+          label="server.mjs"
+          code={`import http from 'node:http';
+import express from 'express';
+import { createBibServer } from 'bib/server';
+
+const app = express();
+const httpServer = http.createServer(app);
+
+const bib = createBibServer();
+bib.attach(httpServer);
+
+httpServer.listen(3001, () => {
+  console.log('Server running at http://localhost:3001');
+});`}
+        />
+
+        <h2>2. Render the viewport in React</h2>
+        <p>
+          Drop <code>&lt;BibViewport /&gt;</code> into any sized container. It fills{' '}
+          <code>100%</code> of its parent width and height with no extra UI attached.
+        </p>
+        <CodeBlock
+          label="App.tsx"
+          code={`import { BibViewport } from 'bib/react';
+
+export function App() {
+  return (
+    <div style={{ width: '100vw', height: '100vh' }}>
+      <BibViewport
+        endpoint="ws://localhost:3001/__bib_ws__"
+        url="https://example.com/"
+      />
+    </div>
+  );
+}`}
+        />
+
+        <h2>3. Proxy paths in Vite during development</h2>
+        <p>
+          When your frontend dev server and Node backend run on different ports, proxy both paths so
+          relative asset URLs resolve cleanly:
+        </p>
+        <CodeBlock
+          label="vite.config.ts"
+          code={`export default defineConfig({
+  server: {
+    proxy: {
+      '/__bib_ws__': { target: 'http://localhost:3001', ws: true },
+      '/__bib_asset__': { target: 'http://localhost:3001' },
+    },
+  },
+});`}
+        />
+      </>
+    ),
+  },
+  {
+    id: 'react',
+    group: 'Guides',
+    title: 'React Guide',
+    lead: 'Build custom toolbars, tabs, or embedded panels with <BibViewport /> and useBib().',
+    keywords: 'react component viewport ref hook useBib tabs toolbar',
+    render: () => (
+      <>
+        <h2>Component with custom controls</h2>
+        <p>
+          Pass a <code>ref</code> to <code>&lt;BibViewport /&gt;</code> when you want to wire your
+          own Back, Forward, Reload, or address bar controls:
+        </p>
+        <CodeBlock
+          label="BrowserShell.tsx"
+          code={`import { useRef, useState } from 'react';
+import { BibViewport, type BibViewportHandle } from 'bib/react';
+
+export function BrowserShell() {
+  const ref = useRef<BibViewportHandle>(null);
+  const [url, setUrl] = useState('https://example.com/');
+  const [draft, setDraft] = useState(url);
+  const [canBack, setCanBack] = useState(false);
+  const [canForward, setCanForward] = useState(false);
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setUrl(draft);
+        }}
+      >
+        <button type="button" disabled={!canBack} onClick={() => ref.current?.back()}>
+          Back
+        </button>
+        <button type="button" disabled={!canForward} onClick={() => ref.current?.forward()}>
+          Forward
+        </button>
+        <button type="button" onClick={() => ref.current?.reload()}>
+          Reload
+        </button>
+        <input value={draft} onChange={(e) => setDraft(e.target.value)} />
+        <button type="submit">Go</button>
+      </form>
+
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <BibViewport
+          ref={ref}
+          url={url}
+          onUrlChange={setDraft}
+          onHistoryChange={(back, fwd) => {
+            setCanBack(back);
+            setCanForward(fwd);
+          }}
+        />
+      </div>
+    </div>
+  );
+}`}
+        />
+
+        <h2>Using the useBib() hook</h2>
+        <p>
+          If you prefer reactive state (<code>status</code>, <code>title</code>, <code>url</code>,{' '}
+          <code>canGoBack</code>, <code>canGoForward</code>, <code>sessionId</code>,{' '}
+          <code>stats</code>) in one place, use <code>useBib()</code> and attach{' '}
+          <code>containerRef</code> to your container <code>&lt;div&gt;</code>:
+        </p>
+        <CodeBlock
+          label="PortalView.tsx"
+          code={`import { useBib } from 'bib/react';
+
+export function PortalView() {
+  const bib = useBib({
+    endpoint: '/__bib_ws__',
+    initialUrl: 'https://intranet.company.internal/',
+  });
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div>
+        <button disabled={!bib.canGoBack} onClick={bib.back}>Back</button>
+        <span>{bib.title || bib.url}</span>
+        <span>({bib.status})</span>
+      </div>
+      <div ref={bib.containerRef} style={{ flex: 1, minHeight: 0 }} />
+    </div>
+  );
+}`}
+        />
+
+        <h2>Keeping multiple tabs alive</h2>
+        <p>
+          Each mounted <code>&lt;BibViewport /&gt;</code> owns an isolated server session. To let
+          users switch between open tabs without reloading pages, render all open tabs and hide
+          inactive ones with <code>display: &apos;none&apos;</code>. When a user closes a tab,
+          unmounting its component automatically destroys that session on the server.
+        </p>
+      </>
+    ),
+  },
+  {
+    id: 'vanilla-client',
+    group: 'Guides',
+    title: 'Vanilla JS Client',
+    lead: 'Use BibClient directly in plain HTML, Vue, Svelte, or Angular.',
+    keywords: 'vanilla client BibClient mount events navigate destroy',
+    render: () => (
+      <>
+        <p>
+          <code>bib/client</code> has zero framework dependencies and never imports Node.js APIs.
+          Create a <code>BibClient</code>, subscribe to the events you care about, and mount it into
+          any DOM element:
+        </p>
+        <CodeBlock
+          label="app.ts"
+          code={`import { BibClient } from 'bib/client';
+
+const client = new BibClient({
+  endpoint: '/__bib_ws__',
+  initialUrl: 'https://example.com/',
+});
+
+const stopLoad = client.on('load', ({ url, title }) => {
+  document.title = title;
+  console.log('Page ready:', url);
+});
+
+client.on('status', ({ status }) => {
+  console.log('Connection:', status);
+});
+
+client.mount(document.getElementById('browser-box')!);
+
+// Programmatic control
+client.navigate('https://github.com/');
+client.back();
+client.reload();
+
+// Clean up when leaving the view
+stopLoad();
+client.destroy();`}
+        />
+
+        <h2>Events</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th>Payload</th>
+                <th>When it fires</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>status</code></td>
+                <td><code>{'{ status, attempt? }'}</code></td>
+                <td>Connection state changes (<code>connecting</code>, <code>ready</code>, <code>reconnecting</code>, <code>closed</code>, <code>error</code>)</td>
+              </tr>
+              <tr>
+                <td><code>ready</code></td>
+                <td><code>{'{ sessionId, resumed, url? }'}</code></td>
+                <td>Session is ready or transparently resumed after a drop</td>
+              </tr>
+              <tr>
+                <td><code>navigate</code></td>
+                <td><code>{'{ url }'}</code></td>
+                <td>Top-level navigation started on the server</td>
+              </tr>
+              <tr>
+                <td><code>load</code></td>
+                <td><code>{'{ url, title, isNavigation }'}</code></td>
+                <td>A snapshot was applied to the viewport</td>
+              </tr>
+              <tr>
+                <td><code>history</code></td>
+                <td><code>{'{ canGoBack, canGoForward }'}</code></td>
+                <td>Back/forward availability changed</td>
+              </tr>
+              <tr>
+                <td><code>download</code></td>
+                <td><code>{'{ filename, url }'}</code></td>
+                <td>The remote page triggered a file download</td>
+              </tr>
+              <tr>
+                <td><code>error</code></td>
+                <td><code>{'{ code?, message }'}</code></td>
+                <td>Server rejected a URL, context payload, or session init</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </>
+    ),
+  },
+  {
+    id: 'server-setup',
+    group: 'Guides',
+    title: 'Server Setup',
+    lead: 'Configure Chromium, memory optimization, session limits, and graceful shutdown.',
+    keywords: 'server createBibServer attach express fastify chromium blockServerMedia low ram',
+    render: () => (
+      <>
+        <h2>Attaching to any HTTP server</h2>
+        <p>
+          <code>bib.attach(httpServer)</code> automatically intercepts requests to{' '}
+          <code>assetPath</code> ahead of Express or Fastify so your web framework does not return a
+          competing <code>404</code>. Calling the returned <code>detach()</code> restores the
+          original listeners cleanly.
+        </p>
+        <CodeBlock
+          label="server.ts"
+          code={`import http from 'node:http';
+import { createBibServer } from 'bib/server';
+
+const httpServer = http.createServer(yourApp);
+const bib = createBibServer({
+  wsPath: '/__bib_ws__',
+  assetPath: '/__bib_asset__',
+  maxSessions: 50,
+  idleTimeoutMs: 30 * 60_000,
+  disconnectGraceMs: 120_000,
+  blockServerMedia: true,
+});
+
+bib.attach(httpServer);
+
+const shutdown = async () => {
+  await bib.close();
+  httpServer.closeAllConnections?.();
+  httpServer.close(() => process.exit(0));
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);`}
+        />
+
+        <h2>Low-RAM server mode</h2>
+        <p>
+          With <code>blockServerMedia: true</code> (enabled by default), server Chromium skips
+          downloading web fonts and media files and fulfills image requests with a 68-byte 1x1
+          transparent PNG. Meanwhile, the user&apos;s browser fetches the real high-resolution
+          images and fonts through <code>/__bib_asset__</code>.
+        </p>
+        <p>
+          If a particular site draws images onto a server-side <code>&lt;canvas&gt;</code>, you can
+          turn media blocking off globally or per session with{' '}
+          <code>client.setOptions({'{ blockServerMedia: false }'})</code>.
+        </p>
+
+        <h2>Deploying behind a reverse proxy</h2>
+        <ul>
+          <li>Enable WebSocket upgrades (<code>Upgrade</code> and <code>Connection</code> headers) on <code>wsPath</code>.</li>
+          <li>
+            If you run multiple Node.js instances behind a load balancer, enable sticky sessions so
+            a client&apos;s <code>/__bib_asset__?sid=...</code> requests reach the same instance
+            holding its live <code>BrowserContext</code>.
+          </li>
+        </ul>
+      </>
+    ),
+  },
+  {
+    id: 'saving-sessions',
+    group: 'Guides',
+    title: 'Saving User Sessions',
+    lead: 'Persist authenticated cookies (including HttpOnly), localStorage, and sessionStorage as plain JSON.',
+    keywords: 'context PortableUserContext cookies HttpOnly localStorage sessionStorage intranet sso save restore',
+    render: () => (
+      <>
+        <p>
+          In corporate intranets or SaaS workspaces, users should not have to sign in again every
+          time a server session restarts. <code>bib</code> exports a user&apos;s complete browser
+          state as a plain JSON object called <code>PortableUserContext</code>:
+        </p>
+        <ul>
+          <li>All cookies across visited domains, including <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite</code></li>
+          <li>Per-origin <code>localStorage</code> entries</li>
+          <li>Per-origin <code>sessionStorage</code> entries (injected before page scripts run)</li>
+          <li>The last visited URL (<code>lastUrl</code>)</li>
+        </ul>
+
+        <h2>Backend persistence (recommended)</h2>
+        <p>
+          Keep sensitive <code>HttpOnly</code> cookies off the frontend by exporting from your
+          backend with <code>bib.exportSessionContext(sessionId)</code> and automatically
+          re-hydrating new sessions with <code>resolveInitialContext</code>:
+        </p>
+        <CodeBlock
+          label="context-store.ts"
+          code={`import { createBibServer } from 'bib/server';
+import { parseContext, serializeContext } from 'bib/protocol';
+
+const bib = createBibServer({
+  async resolveInitialContext(req) {
+    const userId = getUserFromRequest(req);
+    const encrypted = await db.findSavedContext(userId);
+    return encrypted ? parseContext(decrypt(encrypted)) : null;
+  },
+});
+
+// Trigger from your own POST /api/save-session route
+export async function saveUserSession(userId: string, sessionId: string) {
+  const ctx = await bib.exportSessionContext(sessionId);
+  if (!ctx) return false;
+  await db.upsertSavedContext(userId, encrypt(serializeContext(ctx)));
+  return true;
+}`}
+        />
+
+        <h2>Client-side export and restore</h2>
+        <p>
+          During development or single-user tools, you can also export and restore straight from the
+          client. Setting <code>freshSession: true</code> destroys the old session and boots a
+          brand-new isolated context hydrated with the saved state:
+        </p>
+        <CodeBlock
+          label="client-context.ts"
+          code={`const saved = await viewportRef.current?.exportContext();
+
+// Later, restore into a brand-new isolated session
+if (saved) {
+  await viewportRef.current?.importContext(saved, {
+    freshSession: true,
+    navigateToLastUrl: true,
+  });
+}`}
+        />
+
+        <div className="callout">
+          Treat serialized <code>PortableUserContext</code> strings like passwords or session
+          tokens. Encrypt them at rest (for example with AES-256-GCM) and scope every record to the
+          authenticated user who owns it.
+        </div>
+      </>
+    ),
+  },
+  {
+    id: 'reconnection',
+    group: 'Guides',
+    title: 'Reconnection & Reliability',
+    lead: 'Keep user sessions alive across brief network drops without losing open forms or page state.',
+    keywords: 'websocket disconnect reconnect grace window heartbeat ping pong resume',
+    render: () => (
+      <>
+        <p>
+          Laptops sleep, mobile networks switch towers, and corporate proxies drop idle sockets.{' '}
+          <code>bib</code> handles disconnects out of the box on both sides:
+        </p>
+        <ol>
+          <li>
+            <strong>Grace window on the server:</strong> When a WebSocket closes unexpectedly,{' '}
+            <code>bib/server</code> keeps the live <code>BrowserContext</code> alive for{' '}
+            <code>disconnectGraceMs</code> (2 minutes by default).
+          </li>
+          <li>
+            <strong>Heartbeat checks:</strong> Every 15 seconds the client sends a lightweight{' '}
+            <code>ping</code>. If no <code>pong</code> arrives within 10 seconds, it closes the
+            stale socket and starts reconnecting.
+          </li>
+          <li>
+            <strong>Exponential backoff:</strong> The client retries automatically (400 ms up to 8
+            seconds) with <code>?sid=&lt;sessionId&gt;</code>.
+          </li>
+          <li>
+            <strong>Seamless resume:</strong> If the server session is still inside its grace
+            window, the socket reattaches (<code>resumed: true</code>) and immediately pushes a
+            fresh snapshot. Open modals, typed fields, and JavaScript state stay intact.
+          </li>
+          <li>
+            <strong>Expired session fallback:</strong> If the server restarted or the grace window
+            passed, the client starts a fresh session and automatically navigates back to the
+            user&apos;s last URL (and runs <code>resolveInitialContext</code> if configured).
+          </li>
+        </ol>
+
+        <h2>Testing disconnects locally</h2>
+        <p>
+          You can simulate a sudden network drop without destroying the remote session using{' '}
+          <code>disconnect()</code>:
+        </p>
+        <CodeBlock
+          label="test-drop.ts"
+          code={`// Drops the WebSocket and lets BibClient automatically reconnect and resume
+client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
+        />
+      </>
+    ),
+  },
+  {
+    id: 'security-api',
+    group: 'Reference',
+    title: 'Security & API Reference',
+    lead: 'Lock down production deployments and look up every option across bib/server, bib/client, bib/react, and bib/protocol.',
+    keywords: 'security auth authorizeUpgrade validateUrl ssrf api reference options',
+    render: (repoUrl) => (
+      <>
+        <h2>Production security hooks</h2>
+        <p>
+          Because your server fetches remote URLs on behalf of connected users, always configure{' '}
+          <code>authorizeUpgrade</code> and <code>validateUrl</code> in production:
+        </p>
+        <CodeBlock
+          label="security.ts"
+          code={`const bib = createBibServer({
+  maxSessions: 50,
+  idleTimeoutMs: 30 * 60_000,
+
+  async authorizeUpgrade(req) {
+    const session = await verifyUserSession(req);
+    if (!session) {
+      return { allowed: false, statusCode: 401, reason: 'Unauthorized' };
+    }
+    return { allowed: true };
+  },
+
+  validateUrl(rawUrl) {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    // Block cloud metadata & loopback addresses
+    if (parsed.hostname === '169.254.169.254' || parsed.hostname === 'localhost') {
+      return false;
+    }
+    return true;
+  },
+});`}
+        />
+
+        <h2>bib/server — createBibServer(options)</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Option</th>
+                <th>Default</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>wsPath</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>WebSocket upgrade path</td></tr>
+              <tr><td><code>assetPath</code></td><td><code>&apos;/__bib_asset__&apos;</code></td><td>Authenticated asset streaming path</td></tr>
+              <tr><td><code>executablePath</code></td><td>auto</td><td>Custom Chrome/Chromium binary path</td></tr>
+              <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG on server</td></tr>
+              <tr><td><code>disconnectGraceMs</code></td><td><code>120000</code></td><td>Time (ms) to keep session alive on WS drop</td></tr>
+              <tr><td><code>idleTimeoutMs</code></td><td><code>1800000</code></td><td>Inactivity reaper timeout in ms (<code>0</code> disables)</td></tr>
+              <tr><td><code>maxSessions</code></td><td><code>50</code></td><td>Maximum concurrent Chromium contexts</td></tr>
+              <tr><td><code>authorizeUpgrade</code></td><td>—</td><td>Auth gate run before accepting a WS upgrade</td></tr>
+              <tr><td><code>validateUrl</code></td><td>—</td><td>URL allow/deny policy for navigations &amp; assets</td></tr>
+              <tr><td><code>resolveInitialContext</code></td><td>—</td><td>Pre-hydrate new sessions with saved user context</td></tr>
+              <tr><td><code>onSessionEvent</code></td><td>—</td><td>Lifecycle observer for logging and metrics</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>bib/client — new BibClient(options)</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Option</th>
+                <th>Default</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>endpoint</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>Relative path or full <code>ws://</code>/<code>wss://</code> URL</td></tr>
+              <tr><td><code>initialUrl</code></td><td>—</td><td>URL opened automatically on first connect</td></tr>
+              <tr><td><code>initialContext</code></td><td>—</td><td>Saved context imported on first fresh connect</td></tr>
+              <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>
+              <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
+              <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>
+              <tr><td><code>heartbeatIntervalMs</code></td><td><code>15000</code></td><td>Heartbeat ping interval in ms (<code>0</code> disables)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>bib/protocol helpers</h2>
+        <ul>
+          <li><code>createEmptyContext(lastUrl?)</code> — Creates a blank v1 <code>PortableUserContext</code>.</li>
+          <li><code>isValidPortableContext(value)</code> — Strict runtime schema validator.</li>
+          <li><code>serializeContext(ctx)</code> / <code>parseContext(raw)</code> — Validated JSON encoding and decoding.</li>
+          <li><code>summarizeContext(ctx)</code> — Safe metadata counts without exposing cookie values.</li>
+        </ul>
+
+        <p>
+          Full TypeScript declarations are bundled with every subpath export, and complete codebase
+          architecture notes are available in{' '}
+          <a href={`${repoUrl}/blob/main/docs/INTERNALS.md`} target="_blank" rel="noreferrer">
+            docs/INTERNALS.md
+          </a>
+          .
+        </p>
+      </>
+    ),
+  },
+];

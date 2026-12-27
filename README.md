@@ -1,0 +1,503 @@
+# bib
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D18.18-brightgreen.svg)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6.svg)](https://www.typescriptlang.org)
+
+Headless browser-in-browser library for Node.js and the web.
+
+`bib` runs remote web pages in isolated Chromium contexts on your server and streams their live DOM and CSS over WebSocket to a sandboxed viewport in the browser. There is no video encoding, no screenshot polling, and no opinionated UI chrome. You get a raw viewport box on the frontend and a raw HTTP/WebSocket handler on the backend.
+
+## Table of Contents
+
+- [Why bib](#why-bib)
+- [How It Works](#how-it-works)
+- [DOM/CSS Streaming vs. Video Streaming](#domcss-streaming-vs-video-streaming)
+- [Package Entrypoints](#package-entrypoints)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+  - [1. Server (Node.js / Express)](#1-server-nodejs--express)
+  - [2. React (`bib/react`)](#2-react-bibreact)
+  - [3. Vanilla JavaScript (`bib/client`)](#3-vanilla-javascript-bibclient)
+- [User Context Persistence](#user-context-persistence)
+- [Reconnection and Fault Tolerance](#reconnection-and-fault-tolerance)
+- [Security and Access Control](#security-and-access-control)
+- [Low-RAM Server Optimization](#low-ram-server-optimization)
+- [API Reference](#api-reference)
+  - [`bib/server`](#bibserver)
+  - [`bib/client`](#bibclient)
+  - [`bib/react`](#bibreact)
+  - [`bib/protocol`](#bibprotocol)
+- [Supported Web Features and Known Limitations](#supported-web-features-and-known-limitations)
+- [Examples](#examples)
+- [Architecture and Internals](#architecture-and-internals)
+- [Development and Testing](#development-and-testing)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Why bib
+
+Embedding third-party sites or internal corporate portals inside another web application runs into three walls:
+
+1. **Framing headers**: Sites send `X-Frame-Options: DENY` or `Content-Security-Policy: frame-ancestors 'none'`, blocking standard `<iframe>` tags.
+2. **Rewriting proxies break modern auth**: Reverse proxies that rewrite URLs onto `localhost` or your host domain break domain-bound mechanisms such as Google reCAPTCHA site keys, SAML/OIDC IdP redirects (Microsoft Entra ID, Okta, Keycloak), and strict `SameSite` cookie flows.
+3. **Remote video streaming is heavy**: Streaming a remote browser via WebRTC/H.264 or JPEG screenshots requires high bandwidth, server-side GPU/CPU encoding, and produces blurry text when scaled.
+
+`bib` takes a different path:
+
+- Pages execute on their **real origin** inside an isolated Playwright `BrowserContext`, so SAML, SSO, reCAPTCHA, SPAs, and strict cookies work as intended.
+- Instead of pixels, the server streams **structured HTML + CSSOM** over WebSocket whenever a `MutationObserver` sees a change.
+- The client applies **keyed DOM morphing** and **incremental `<head>` stylesheet reconciliation**, so text stays crisp at native DPI, unchanged images and styles never flicker, and bandwidth stays in the tens of kilobytes per interaction.
+- Both sides are intentionally **raw and headless**: `<BibViewport />` renders only an empty box with no toolbars, borders, or labels; `createBibServer()` ships with no built-in login system or database driver so you plug in your own.
+
+## How It Works
+
+```mermaid
+flowchart LR
+  subgraph Client["Host Browser (bib/client or bib/react)"]
+    VP["Bare sandboxed iframe<br/>(Keyed DOM Morph + Head Reconciler)"]
+    EB["Event Bridge<br/>(click, input, keydown, scroll, hover)"]
+  end
+
+  subgraph Server["Your Node.js Server (bib/server)"]
+    WS["RFC 6455 WebSocket<br/>/__bib_ws__"]
+    AP["Authenticated Asset Proxy<br/>/__bib_asset__"]
+    SM["Session Manager<br/>(FIFO Queue + 120s Grace Window)"]
+    CR["Isolated Chromium BrowserContext<br/>(MutationObserver + DOM/CSS Serializer)"]
+  end
+
+  Site["Target Site (Real Domain)<br/>Google, ERP, SSO, Intranet"]
+
+  EB -- "JSON actions (WS)" --> WS --> SM --> CR
+  CR -- "Real HTTPS + cookies" --> Site
+  CR -- "Structured styles[] + bodyHtml" --> SM --> WS --> VP
+  VP -- "Images / fonts / CSS (?sid=...)" --> AP -- "Attaches session cookies" --> Site
+```
+
+1. A client opens a WebSocket connection to `/__bib_ws__` (optionally passing `?sid=<sessionId>` to resume a dropped session).
+2. `bib/server` creates an isolated `BrowserContext` inside a single shared Chromium process and installs a `MutationObserver` on every loaded page.
+3. On load or DOM mutation, the server serializes the live DOM tree (assigning persistent `data-bib-id` keys), active CSSOM (`document.styleSheets` + `document.adoptedStyleSheets`), open Shadow DOM trees, `<canvas>` snapshots, form values, and nested `<iframe>` documents.
+4. The client reconciles `<head>` stylesheets by key without tearing down unchanged `<style>`/`<link>` nodes, and morphs `<body>` in place using `data-bib-id` keys so focused inputs, images, and scroll positions remain undisturbed.
+5. User interactions (`click`, `dblclick`, `hover`, `input`, `contenteditable`, `change`, `keydown`, `scroll`) are forwarded over WebSocket and executed in strict FIFO order on the server frame.
+6. Static assets (images, fonts, external stylesheets) are fetched directly by the client browser through `/__bib_asset__?sid=<id>&url=...`, which attaches the session's real cookies and `Referer` header without exposing them to the host page.
+
+## DOM/CSS Streaming vs. Video Streaming
+
+| Dimension | `bib` (DOM/CSS Streaming) | Video / Screenshot Streaming (WebRTC, VNC, CDP) |
+|---|---|---|
+| Bandwidth while idle | `0 B/s` (event-driven via `MutationObserver`) | Continuous video bitrate (`0.5–4 Mbps` per user) |
+| Text sharpness & DPI | Native browser font rendering at any zoom/DPI | Lossy compression artifacts and blur on HiDPI |
+| Server CPU per session | Low (no H.264/VP8 video encoding) | High (continuous frame capture + video encoding) |
+| Server RAM per session | ~50–80 MB per active `BrowserContext` (shared process, media skipped) | ~120–250 MB (full decoded media + encoder buffers) |
+| Accessibility & selection | Native DOM text selection, crisp forms, native scrollbars | Canvas/video bitmap only |
+| Best suited for | Corporate portals, ERPs, intranets, dashboards, SaaS, search, docs | 60 FPS WebGL games, DRM video playback |
+
+## Package Entrypoints
+
+`bib` ships as a single package with strict subpath isolation (ESM, CJS, and TypeScript declarations):
+
+| Entrypoint | Runtime | Exports |
+|---|---|---|
+| `bib` | Browser / Shared | Re-exports `bib/protocol` and `bib/client` (never imports `node:*` or `playwright-core`) |
+| `bib/protocol` | Shared | Wire message types, `PortableUserContext` schema and validation helpers |
+| `bib/server` | Node.js >= 18.18 | `createBibServer`, RFC 6455 framing utilities, CSS URL rewriter, server types |
+| `bib/client` | Browser | `BibClient`, `reconcileHeadStyles`, `morphChildren`, `morphNode`, `attachMirrorEventBridge` |
+| `bib/react` | React 18 / 19 | `<BibViewport />`, `useBib`, and React prop/handle types |
+
+`playwright-core` and `react` are **optional peer dependencies**:
+- Backend projects need `playwright-core` (and Chromium installed via `npx playwright install chromium` or a system Chrome binary).
+- Frontend React projects need `react` and do not need `playwright-core`.
+- Vanilla frontend projects need no peer dependencies at all.
+
+## Installation
+
+Backend + React frontend in the same workspace:
+
+```bash
+npm install bib playwright-core react react-dom
+npx playwright install chromium
+```
+
+Or install only what each side needs:
+
+```bash
+# Backend service
+npm install bib playwright-core
+npx playwright install chromium
+
+# Frontend-only React app
+npm install bib react react-dom
+
+# Frontend-only vanilla JS/TS app
+npm install bib
+```
+
+> If Google Chrome or Chromium is already installed on your server (for example `/usr/bin/google-chrome` on Linux), `bib/server` automatically falls back to it if Playwright's bundled Chromium is not present. You can also pass an explicit `executablePath` to `createBibServer()`.
+
+## Quick Start
+
+### 1. Server (Node.js / Express)
+
+`bib.attach(httpServer)` attaches both `/__bib_asset__` and `/__bib_ws__` to any Node `http.Server` (including Express, Fastify, Koa, or raw `node:http`).
+
+```ts
+import http from 'node:http';
+import express from 'express';
+import { createBibServer } from 'bib/server';
+
+const app = express();
+const httpServer = http.createServer(app);
+
+const bib = createBibServer({
+  blockServerMedia: true,
+  disconnectGraceMs: 120_000,
+});
+
+bib.attach(httpServer);
+
+httpServer.listen(3001, () => {
+  console.log('Listening on http://localhost:3001');
+});
+```
+
+If you prefer manual middleware wiring instead of `attach()`, use `bib.handleHttpRequest(req, res)` and `bib.handleUpgrade(req, socket)`:
+
+```ts
+app.use((req, res, next) => {
+  bib.handleHttpRequest(req, res).then((handled) => {
+    if (!handled) next();
+  });
+});
+
+httpServer.on('upgrade', (req, socket) => {
+  bib.handleUpgrade(req, socket);
+});
+```
+
+### 2. React (`bib/react`)
+
+`<BibViewport />` renders only an empty `<div>` containing the mirrored viewport — no toolbar, no status text, no borders. Build whatever shell your app needs around it:
+
+```tsx
+import { useRef, useState } from 'react';
+import { BibViewport, type BibViewportHandle } from 'bib/react';
+
+export function BrowserBox() {
+  const ref = useRef<BibViewportHandle>(null);
+  const [url, setUrl] = useState('https://example.com/');
+  const [input, setInput] = useState(url);
+  const [canGoBack, setCanGoBack] = useState(false);
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setUrl(input);
+        }}
+      >
+        <button type="button" disabled={!canGoBack} onClick={() => ref.current?.back()}>
+          Back
+        </button>
+        <button type="button" onClick={() => ref.current?.reload()}>
+          Reload
+        </button>
+        <input value={input} onChange={(e) => setInput(e.target.value)} />
+        <button type="submit">Go</button>
+      </form>
+
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <BibViewport
+          ref={ref}
+          endpoint="ws://localhost:3001/__bib_ws__"
+          url={url}
+          onUrlChange={setInput}
+          onHistoryChange={(back) => setCanGoBack(back)}
+        />
+      </div>
+    </div>
+  );
+}
+```
+
+If you want full reactive state (`status`, `title`, `url`, `stats`, `canGoBack`, `canGoForward`, `sessionId`) without managing separate `useState` hooks, use `useBib()`:
+
+```tsx
+import { useBib } from 'bib/react';
+
+export function EmbeddedPortal() {
+  const bib = useBib({
+    endpoint: '/__bib_ws__',
+    initialUrl: 'https://portal.company.internal/',
+  });
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+      <div>
+        <button disabled={!bib.canGoBack} onClick={bib.back}>Back</button>
+        <button disabled={!bib.canGoForward} onClick={bib.forward}>Forward</button>
+        <span>{bib.title || bib.url}</span>
+      </div>
+      <div ref={bib.containerRef} style={{ flex: 1, minHeight: 0 }} />
+    </div>
+  );
+}
+```
+
+### 3. Vanilla JavaScript (`bib/client`)
+
+`BibClient` has zero framework dependencies and works with plain HTML, Vue, Svelte, or Angular:
+
+```ts
+import { BibClient } from 'bib/client';
+
+const client = new BibClient({
+  endpoint: '/__bib_ws__',
+  initialUrl: 'https://example.com/',
+});
+
+client.on('load', ({ url, title }) => {
+  console.log('Loaded:', title, url);
+});
+
+client.mount(document.getElementById('viewport')!);
+
+// Later:
+client.navigate('https://github.com/');
+client.back();
+client.destroy();
+```
+
+## User Context Persistence
+
+A common requirement for corporate intranets and multi-tenant workspaces is letting a user sign in once inside the virtual browser, saving their authenticated context, and restoring it cleanly in future sessions.
+
+`bib` models this through **`PortableUserContext`** — a plain JSON object containing:
+
+- All cookies for every visited domain, **including `HttpOnly`, `Secure`, and `SameSite` cookies**
+- Per-origin `localStorage` entries
+- Per-origin `sessionStorage` entries (re-injected via `context.addInitScript()` before page scripts run)
+- `lastUrl` and `exportedAt` metadata
+
+### Exporting and restoring from the backend (recommended for production)
+
+Keep sensitive `HttpOnly` cookies on your backend by exporting via `bib.exportSessionContext(sessionId)` and hydrating new sessions via `resolveInitialContext`:
+
+```ts
+import { createBibServer } from 'bib/server';
+import { parseContext, serializeContext } from 'bib/protocol';
+
+const bib = createBibServer({
+  async resolveInitialContext(req) {
+    const userId = getAuthenticatedUserId(req);
+    const encryptedRow = await db.getUserBrowserContext(userId);
+    return encryptedRow ? parseContext(decrypt(encryptedRow)) : null;
+  },
+});
+
+// Save on demand (e.g. POST /api/browser/save-context or on logout):
+const ctx = await bib.exportSessionContext(sessionId);
+if (ctx) {
+  await db.saveUserBrowserContext(userId, encrypt(serializeContext(ctx)));
+}
+```
+
+### Exporting and restoring from the client
+
+You can also export and restore directly through `BibClient` or `BibViewportHandle`:
+
+```ts
+// Export from current session
+const ctx = await viewportRef.current?.exportContext();
+
+// Later, destroy the old session and restore into a brand-new isolated BrowserContext
+if (ctx) {
+  await viewportRef.current?.importContext(ctx, {
+    freshSession: true,
+    navigateToLastUrl: true,
+  });
+}
+```
+
+> **Security note**: `PortableUserContext` contains live authentication tokens and `HttpOnly` cookies. Always encrypt serialized contexts at rest (e.g. AES-256-GCM) and scope access strictly per authenticated user.
+
+## Reconnection and Fault Tolerance
+
+WebSocket drops (Wi-Fi switches, laptop sleep, proxy timeouts) are handled on both sides without losing the user's open page or in-memory JavaScript state:
+
+1. **Server grace window (`disconnectGraceMs`, default `120_000 ms`)**: When a WebSocket closes unexpectedly, the server does not immediately kill the `BrowserContext`. It keeps the live session waiting for up to 2 minutes.
+2. **Client heartbeat (`heartbeatIntervalMs: 15_000`, `heartbeatTimeoutMs: 10_000`)**: Detects half-open TCP connections proactively via application-level `ping`/`pong`.
+3. **Exponential backoff reconnect**: The client retries automatically (`400ms`, `800ms`, `1.6s`, `3.2s`, `6.4s`, capped at `8s`) passing `?sid=<sessionId>`.
+4. **Transparent resume (`resumed: true`)**: If the server session is still inside its grace window, the socket reattaches to the exact live `BrowserContext`, sends a fresh snapshot, and preserves 100% of open forms, scroll position, and JS state.
+5. **Expired-session fallback (`resumed: false`)**: If the server restarted or the grace window elapsed, the client receives a fresh session and automatically navigates back to the user's last live URL (with `resolveInitialContext` restoring saved auth if configured).
+
+To intentionally destroy the remote session immediately (for example, when closing a tab), call `client.destroy()` or unmount `<BibViewport />`, which sends `{ type: 'destroy' }` and frees server memory right away.
+
+## Security and Access Control
+
+`bib/server` does not hardcode an authentication scheme. Instead, it exposes two mandatory production hooks so you enforce your own security policy:
+
+```ts
+const bib = createBibServer({
+  maxSessions: 50,
+  idleTimeoutMs: 30 * 60_000,
+
+  // 1. Gate every WebSocket connection with your existing auth layer
+  async authorizeUpgrade(req) {
+    const user = await verifySessionCookieOrJwt(req);
+    if (!user) {
+      return { allowed: false, statusCode: 401, reason: 'Authentication required' };
+    }
+    return { allowed: true };
+  },
+
+  // 2. Prevent SSRF against internal cloud metadata or private networks
+  validateUrl(rawUrl) {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.hostname === '169.254.169.254' || parsed.hostname === 'localhost') {
+      return false;
+    }
+    return true;
+  },
+});
+```
+
+Additional built-in isolation guarantees:
+
+- Every session runs in its own Playwright `BrowserContext` — cookies, `localStorage`, `sessionStorage`, and HTTP cache are never shared across sessions.
+- The mirrored document inside the client browser has all `<script>`, `<noscript>`, CSP `<meta>`, and inline `on*` event handler attributes stripped, so untrusted third-party scripts never execute inside your host application's origin.
+- `validateUrl` is checked before top-level navigation, subframe/document requests, `window.open` popups, `import_context` URLs, and `/__bib_asset__` requests.
+- `maxWsPayloadBytes` (default 16 MB) prevents oversized WebSocket frames from exhausting server memory.
+
+## Low-RAM Server Optimization
+
+By default, `blockServerMedia` is `true`:
+
+- Server Chromium aborts `font` and `media` requests and fulfills `image` requests with a 68-byte 1x1 transparent PNG (so page `img.onload` handlers still run normally).
+- The client browser downloads the real high-resolution images, SVGs, and web fonts directly through `/__bib_asset__?sid=<id>&url=...`.
+
+If a specific site draws images onto a server-side `<canvas>` using `ctx.drawImage(img, ...)` and needs real image bytes inside Chromium, you can disable media blocking globally (`createBibServer({ blockServerMedia: false })`) or per session (`client.setOptions({ blockServerMedia: false })`).
+
+## API Reference
+
+### `bib/server`
+
+#### `createBibServer(options?: BibServerOptions): BibServer`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `wsPath` | `string` | `'/__bib_ws__'` | WebSocket upgrade path |
+| `assetPath` | `string` | `'/__bib_asset__'` | Authenticated asset streaming endpoint |
+| `executablePath` | `string` | auto-detected | Explicit Chrome/Chromium binary path |
+| `launchArgs` | `string[]` | `[]` | Extra CLI arguments appended to Chromium launch flags |
+| `headless` | `boolean` | `true` | Run Chromium in headless mode |
+| `defaultViewport` | `{ width: number; height: number }` | `{ width: 1280, height: 800 }` | Initial viewport assigned to new sessions |
+| `locale` | `string` | `'en-US'` | Browser locale |
+| `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
+| `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for images on server Chromium |
+| `disconnectGraceMs` | `number` | `120_000` | Grace window (ms) before destroying a disconnected session |
+| `idleTimeoutMs` | `number` | `1_800_000` | Inactivity timeout (ms) before reaping a session (`0` disables) |
+| `maxSessions` | `number` | `50` | Maximum concurrent live `BrowserContext` sessions |
+| `fallbackPollMs` | `number` | `3_000` | Fallback snapshot check interval (ms) for `<canvas>`/child frames |
+| `maxWsPayloadBytes` | `number` | `16_777_216` | Maximum incoming WebSocket message size in bytes |
+| `authorizeUpgrade` | `(req) => UpgradeAuthResult \| Promise<...>` | `undefined` | Optional auth gate executed before accepting WS upgrades |
+| `validateUrl` | `(url, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional URL allow/deny policy (SSRF protection) |
+| `resolveInitialContext` | `(req, sessionId) => PortableUserContext \| null \| Promise<...>` | `undefined` | Pre-hydrates new sessions with a stored `PortableUserContext` |
+| `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `context_exported`, `context_imported`, `destroyed` |
+
+#### `BibServer` methods
+
+- `server.attach(httpServer)` — Attaches both HTTP asset proxying (ahead of existing Express/Fastify listeners) and WebSocket upgrade handling. Returns a `detach()` function.
+- `server.handleHttpRequest(req, res)` — Returns `Promise<boolean>` (`true` if handled).
+- `server.handleUpgrade(req, socket)` — Returns `boolean` (`true` if handled).
+- `server.exportSessionContext(sessionId)` — Exports a live session's `PortableUserContext` directly on the server.
+- `server.destroySession(sessionId)` — Immediately closes and removes a session.
+- `server.getStats()` — Returns `{ activeSessions, connectedSessions, disconnectedGraceSessions, browserConnected }`.
+- `server.close()` — Destroys all active sessions, stops timers, and shuts down Chromium.
+
+### `bib/client`
+
+#### `new BibClient(options?: BibClientOptions)`
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `endpoint` | `string` | `'/__bib_ws__'` | Relative WS path or full `ws://` / `wss://` URL |
+| `initialUrl` | `string` | `undefined` | URL opened automatically once connected |
+| `initialContext` | `PortableUserContext` | `undefined` | Context imported immediately on first fresh connect |
+| `sessionId` | `string` | `''` | Optional session ID to attach or resume |
+| `blockServerMedia` | `boolean` | server default | Override server media blocking on connect |
+| `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
+| `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
+| `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |
+| `heartbeatIntervalMs` | `number` | `15_000` | Heartbeat ping interval (`0` disables) |
+| `heartbeatTimeoutMs` | `number` | `10_000` | Pong timeout before forcing reconnect |
+| `WebSocket` | `typeof WebSocket` | `globalThis.WebSocket` | Custom WebSocket constructor (e.g. for tests) |
+
+#### `BibClient` methods & properties
+
+- **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
+- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia })`
+- **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
+- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
+- **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `resumedCount`, `stats`.
+
+### `bib/react`
+
+- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
+- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, resumedCount, stats, error, navigate, back, forward, reload, resize, setOptions, exportContext, importContext, connect, disconnect, destroy, getClient }`.
+
+### `bib/protocol`
+
+- `BIB_PROTOCOL_VERSION` (`1`)
+- `createEmptyContext(lastUrl?)`
+- `isValidPortableContext(value)`
+- `serializeContext(context)` / `parseContext(raw)`
+- `summarizeContext(context)`
+- `isServerMessage(value)` / `isClientMessage(value)`
+
+## Supported Web Features and Known Limitations
+
+### Supported
+- Full modern HTML5, CSS3, CSS Grid/Flexbox, SVG, web fonts, responsive layouts
+- JavaScript frameworks (React, Angular, Vue, Svelte, Lit, Web Components) running natively on their real domain
+- Bypassing `X-Frame-Options` (`DENY` / `SAMEORIGIN`) and `Content-Security-Policy: frame-ancestors`
+- Nested `<iframe>` documents (up to 3 levels deep), including nested XFO/CSP-blocked iframes with bidirectional interaction
+- Open Shadow DOM (`mode: 'open'`) including `adoptedStyleSheets` and shadow DOM interactions
+- Live `<canvas>` snapshots, `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`
+- Click, double-click, hover menus, keyboard navigation (`Enter`, `Escape`, `Tab`, `ArrowUp`, `ArrowDown`), window and inner container scrolling
+- `window.open` / `target="_blank"` popup capture, download notifications, native `back()`/`forward()`/`reload()`
+- Full session persistence (`HttpOnly` cookies + `localStorage` + `sessionStorage`)
+
+### Known Limitations
+- **Closed Shadow DOM (`mode: 'closed'`)**: Not inspectable by standard DOM APIs, so closed shadow roots cannot be serialized from inside the page.
+- **High-FPS WebGL / 3D Canvas / DRM Video**: `<canvas>` elements are synced as PNG snapshots rather than 60 FPS video streams, and Widevine/FairPlay DRM media is out of scope.
+- **Server-side Chromium footprint**: Each active session holds a Playwright `BrowserContext` (~50–80 MB RAM). Use `maxSessions`, `idleTimeoutMs`, and `disconnectGraceMs` to size capacity for your deployment.
+- **Same-origin host proxying**: When deploying behind a reverse proxy (Nginx, Caddy, Cloudflare, ALB), make sure WebSocket upgrades are enabled on `wsPath` (`/__bib_ws__`) and HTTP requests to `assetPath` (`/__bib_asset__`) are routed to the same server instance (sticky sessions if scaling horizontally across multiple Node instances).
+
+## Examples
+
+- [`examples/basic-express-react`](./examples/basic-express-react) — Minimal Express backend + React `<BibViewport />` with a custom address bar.
+- [`examples/intranet-context-save`](./examples/intranet-context-save) — Zero-framework Node.js + vanilla `BibClient` saving and auto-restoring per-user `PortableUserContext` JSON on the server.
+
+## Architecture and Internals
+
+For a detailed module-by-module walkthrough of the codebase — including the wire protocol, RFC 6455 frame decoder, live DOM/CSSOM serializer, keyed morphing algorithm, and session lifecycle — see [`docs/INTERNALS.md`](./docs/INTERNALS.md).
+
+## Development and Testing
+
+```bash
+npm install
+npm run typecheck   # Strict TypeScript check
+npm test            # Vitest unit tests (protocol, server, client, react)
+npm run build       # Dual ESM + CJS + .d.ts build via tsup
+npm run test:e2e    # Self-contained 8-scenario Playwright E2E suite
+```
+
+## Contributing
+
+Bug reports, test cases, and pull requests are welcome. Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`docs/INTERNALS.md`](./docs/INTERNALS.md) before opening a PR. For security vulnerabilities, see [`SECURITY.md`](./SECURITY.md).
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE).

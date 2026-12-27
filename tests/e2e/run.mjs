@@ -1,0 +1,778 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { createBibServer } from '../../dist/server/index.js';
+import { isValidPortableContext } from '../../dist/protocol/index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '../..');
+const CLIENT_BUNDLE = path.join(ROOT, 'dist/client/index.js');
+
+function resolveChrome() {
+  try {
+    const p = chromium.executablePath();
+    if (p && fs.existsSync(p)) return p;
+  } catch {}
+  for (const c of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+    if (fs.existsSync(c)) return c;
+  }
+  return undefined;
+}
+
+const SVG_LOGO = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="32"><rect width="120" height="32" rx="4" fill="#0ea5e9"/><text x="16" y="21" fill="#fff" font-family="sans-serif" font-size="14">bib logo</text></svg>`;
+
+const HOST_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>bib E2E Host</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f172a; }
+    #vp1 { width: 100%; height: 700px; }
+    #vp2 { width: 100%; height: 200px; }
+  </style>
+</head>
+<body>
+  <div id="vp1"></div>
+  <div id="vp2"></div>
+  <script type="module">
+    import { BibClient } from '/bib-client.js';
+    window.__BibClient = BibClient;
+    window.__errors = [];
+    window.__bib = new BibClient({
+      endpoint: '/__bib_ws__',
+      reconnectBaseDelayMs: 250,
+      heartbeatIntervalMs: 5000,
+    });
+    window.__bib.on('error', (err) => window.__errors.push(err));
+    window.__bib.mount(document.getElementById('vp1'));
+  </script>
+</body>
+</html>`;
+
+const FEATURES_HTML = `<!doctype html>
+<html>
+<head>
+  <title>Features Target</title>
+  <link rel="stylesheet" href="/target/styles.css" />
+  <style>
+    body { background: #0f172a; color: #f8fafc; font-family: sans-serif; padding: 16px; }
+    .scroll-box { height: 90px; overflow-y: auto; border: 1px solid #475569; padding: 6px; }
+    #hover-panel { display: none; }
+    #hover-panel.open { display: block; color: #34d399; }
+  </style>
+</head>
+<body>
+  <h1 id="title">Features Page</h1>
+  <img id="logo-img" src="/target/logo.svg" width="120" height="32" />
+
+  <div id="shadow-host"></div>
+  <div id="shadow-count">0</div>
+
+  <canvas id="demo-canvas" width="160" height="50"></canvas>
+  <button id="canvas-redraw">Redraw</button>
+
+  <div>
+    <input id="text-in" type="text" value="" />
+    <div id="ce-in" contenteditable="true">init</div>
+    <select id="role-sel">
+      <option value="viewer">Viewer</option>
+      <option value="admin">Admin</option>
+    </select>
+    <input id="agree-cb" type="checkbox" />
+    <div id="form-out">text=|ce=init|role=viewer|cb=false</div>
+  </div>
+
+  <div>
+    <div id="hover-trigger" style="padding:6px;background:#1e293b;display:inline-block;">Hover target</div>
+    <div id="hover-panel">Hover Opened!</div>
+  </div>
+
+  <div id="scroll-box" class="scroll-box">
+    <div style="height: 350px;">Scrollable inner content</div>
+  </div>
+  <div id="scroll-pos">0</div>
+
+  <button id="popup-btn">Open Popup</button>
+
+  <script>
+    // Shadow DOM
+    const host = document.getElementById('shadow-host');
+    const sr = host.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<style>.sbtn{color:#fff;background:#10b981;padding:4px 8px;}</style><button id="shadow-btn" class="sbtn">Shadow Click</button>';
+    let sc = 0;
+    sr.getElementById('shadow-btn').addEventListener('click', () => {
+      sc++;
+      document.getElementById('shadow-count').textContent = String(sc);
+    });
+
+    // Canvas
+    const c = document.getElementById('demo-canvas');
+    const ctx = c.getContext('2d');
+    let frame = 0;
+    const draw = () => {
+      ctx.fillStyle = frame % 2 === 0 ? '#0284c7' : '#16a34a';
+      ctx.fillRect(0, 0, 160, 50);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('Frame ' + frame, 20, 30);
+    };
+    draw();
+    document.getElementById('canvas-redraw').addEventListener('click', () => {
+      frame++;
+      draw();
+    });
+
+    // Forms + contenteditable
+    const textIn = document.getElementById('text-in');
+    const ceIn = document.getElementById('ce-in');
+    const roleSel = document.getElementById('role-sel');
+    const agreeCb = document.getElementById('agree-cb');
+    const formOut = document.getElementById('form-out');
+    const syncForm = () => {
+      formOut.textContent = 'text=' + textIn.value + '|ce=' + ceIn.textContent + '|role=' + roleSel.value + '|cb=' + agreeCb.checked;
+    };
+    textIn.addEventListener('input', syncForm);
+    ceIn.addEventListener('input', syncForm);
+    roleSel.addEventListener('change', syncForm);
+    agreeCb.addEventListener('change', syncForm);
+
+    // Hover
+    document.getElementById('hover-trigger').addEventListener('mouseenter', () => {
+      document.getElementById('hover-panel').classList.add('open');
+    });
+
+    // Inner scroll
+    const sb = document.getElementById('scroll-box');
+    sb.addEventListener('scroll', () => {
+      document.getElementById('scroll-pos').textContent = String(Math.round(sb.scrollTop));
+    });
+
+    // Popup
+    document.getElementById('popup-btn').addEventListener('click', () => {
+      window.open('/target/page2', '_blank');
+    });
+  </script>
+</body>
+</html>`;
+
+const PAGE2_HTML = `<!doctype html>
+<html>
+<head><title>Page Two</title></head>
+<body><h1 id="p2-title">Page Two Loaded</h1></body>
+</html>`;
+
+const NESTED_HOST_HTML = `<!doctype html>
+<html>
+<head><title>Nested Host</title></head>
+<body>
+  <h1>Nested Host</h1>
+  <iframe id="child-xfo" src="/target/nested-child" style="width:400px;height:180px;"></iframe>
+</body>
+</html>`;
+
+const NESTED_CHILD_HTML = `<!doctype html>
+<html>
+<head><title>Nested Child</title></head>
+<body>
+  <h2>Nested XFO Child</h2>
+  <button id="nested-btn">Click Nested</button>
+  <span id="nested-count">0</span>
+  <script>
+    let n = 0;
+    document.getElementById('nested-btn').addEventListener('click', () => {
+      n++;
+      document.getElementById('nested-count').textContent = String(n);
+    });
+  </script>
+</body>
+</html>`;
+
+const STORAGE_HTML = `<!doctype html>
+<html>
+<head><title>Storage & Auth Target</title></head>
+<body>
+  <h1>Storage Target</h1>
+  <div>Counter: <span id="counter">0</span></div>
+  <button id="inc-btn">+1</button>
+  <button id="login-btn">Simulate Login</button>
+  <div id="auth-state">anonymous</div>
+  <script>
+    let count = 0;
+    document.getElementById('inc-btn').addEventListener('click', () => {
+      count++;
+      document.getElementById('counter').textContent = String(count);
+    });
+
+    async function refreshAuthState() {
+      const resp = await fetch('/target/whoami');
+      const data = await resp.json();
+      const ls = localStorage.getItem('user_name') || '';
+      const ss = sessionStorage.getItem('tab_secret') || '';
+      document.getElementById('auth-state').textContent =
+        'httpOnly=' + (data.httpOnly || '') + '|ls=' + ls + '|ss=' + ss;
+    }
+
+    document.getElementById('login-btn').addEventListener('click', async () => {
+      await fetch('/target/set-httponly', { method: 'POST' });
+      localStorage.setItem('user_name', 'Alice');
+      sessionStorage.setItem('tab_secret', 'ss_Alice');
+      await refreshAuthState();
+    });
+
+    void refreshAuthState();
+  </script>
+</body>
+</html>`;
+
+const results = [];
+function record(name, passed, details) {
+  results.push({ name, passed, details });
+  console.log(`[${passed ? 'PASS' : 'FAIL'}] ${name}: ${details}`);
+}
+
+async function waitForMirror(page, selector, predicateFn, arg, timeoutMs = 15_000) {
+  const start = Date.now();
+  let last = null;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const handle = await page.$(`${selector} iframe`);
+      const frame = handle ? await handle.contentFrame() : null;
+      if (frame) {
+        last = await frame.evaluate(predicateFn, arg);
+        if (last && last.ok) return last;
+      }
+    } catch {}
+    await page.waitForTimeout(150);
+  }
+  return last || { ok: false, reason: 'timeout' };
+}
+
+async function getMirrorFrame(page, selector = '#vp1') {
+  const handle = await page.waitForSelector(`${selector} iframe`, { timeout: 10_000 });
+  const frame = await handle.contentFrame();
+  if (!frame) throw new Error(`Mirror iframe not found inside ${selector}`);
+  return frame;
+}
+
+async function run() {
+  if (!fs.existsSync(CLIENT_BUNDLE)) {
+    throw new Error('dist/client/index.js not found — run "npm run build" first.');
+  }
+
+  const clientCode = fs.readFileSync(CLIENT_BUNDLE, 'utf8');
+  const httpServer = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+
+    if (pathname === '/') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(HOST_HTML);
+      return;
+    }
+    if (pathname === '/bib-client.js') {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.end(clientCode);
+      return;
+    }
+    if (pathname === '/target/styles.css') {
+      res.setHeader('Content-Type', 'text/css; charset=utf-8');
+      res.end(`.banner { background-image: url('/target/logo.svg'); }`);
+      return;
+    }
+    if (pathname === '/target/logo.svg') {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.end(SVG_LOGO);
+      return;
+    }
+    if (pathname === '/target/features') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(FEATURES_HTML);
+      return;
+    }
+    if (pathname === '/target/page2') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(PAGE2_HTML);
+      return;
+    }
+    if (pathname === '/target/nested-host') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(NESTED_HOST_HTML);
+      return;
+    }
+    if (pathname === '/target/nested-child') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(NESTED_CHILD_HTML);
+      return;
+    }
+    if (pathname === '/target/storage') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(STORAGE_HTML);
+      return;
+    }
+    if (pathname === '/target/set-httponly') {
+      res.setHeader('Set-Cookie', 'bib_http_only=secret_42; HttpOnly; Path=/; SameSite=Lax');
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (pathname === '/target/whoami') {
+      const cookieHeader = req.headers.cookie || '';
+      const match = /bib_http_only=([^;]+)/.exec(cookieHeader);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ httpOnly: match ? match[1] : '' }));
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end('Not found');
+  });
+
+  const bib = createBibServer({
+    disconnectGraceMs: 30_000,
+    validateUrl: (url) => !url.includes('/target/blocked'),
+  });
+  const detach = bib.attach(httpServer);
+
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const port = httpServer.address().port;
+  const origin = `http://127.0.0.1:${port}`;
+
+  const browser = await chromium.launch({
+    executablePath: resolveChrome(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+
+  const pageErrors = [];
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 960 } });
+    const page = await context.newPage();
+    page.on('pageerror', (e) => pageErrors.push(String(e)));
+
+    await page.goto(origin, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.__bib && window.__bib.status === 'ready', null, { timeout: 15_000 });
+
+    // =========================================================================
+    // Scenario 1: XFO/CSP Bypass, Zero Flicker & Authenticated Asset Streaming
+    // =========================================================================
+    {
+      await page.evaluate((u) => window.__bib.navigate(u), `${origin}/target/features`);
+      const loaded = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const h1 = document.getElementById('title')?.textContent || '';
+          const img = document.getElementById('logo-img');
+          const styles = Array.from(document.querySelectorAll('head [data-bib-sk]'));
+          return {
+            ok:
+              h1 === 'Features Page' &&
+              Boolean(img && img.getAttribute('src')?.startsWith('/__bib_asset__') && img.complete && img.naturalWidth > 0) &&
+              styles.length >= 2,
+            stylesCount: styles.length,
+            imgWidth: img?.naturalWidth || 0,
+          };
+        },
+        null
+      );
+
+      const frame = await getMirrorFrame(page, '#vp1');
+      await frame.evaluate(() => {
+        window.__styleRefs = Array.from(document.querySelectorAll('head [data-bib-sk]'));
+      });
+      const updatesBefore = await page.evaluate(() => window.__bib.stats.updates);
+      await page.waitForTimeout(2500);
+      const updatesAfter = await page.evaluate(() => window.__bib.stats.updates);
+      const stability = await frame.evaluate(() => {
+        const refs = window.__styleRefs || [];
+        return { total: refs.length, preserved: refs.filter((n) => n.isConnected).length };
+      });
+
+      const passed =
+        loaded.ok &&
+        stability.total >= 2 &&
+        stability.preserved === stability.total &&
+        updatesAfter - updatesBefore === 0;
+      record(
+        'Scenario 1: XFO/CSP Bypass + Zero Flicker + Asset Streaming',
+        passed,
+        `imgWidth=${loaded.imgWidth}, stylesPreserved=${stability.preserved}/${stability.total}, idleUpdates=${updatesAfter - updatesBefore}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 2: Shadow DOM, Canvas, Forms, contenteditable, Hover, Scroll, Popup
+    // =========================================================================
+    {
+      const frame = await getMirrorFrame(page, '#vp1');
+
+      await frame.locator('#shadow-host #shadow-btn').click();
+      const shadowOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('shadow-count')?.textContent === '1' }),
+        null,
+        8000
+      );
+
+      const canvasBefore = await frame.evaluate(
+        () => document.getElementById('demo-canvas')?.getAttribute('data-bib-canvas-img') || ''
+      );
+      await frame.locator('#canvas-redraw').click();
+      const canvasOk = await waitForMirror(
+        page,
+        '#vp1',
+        (prev) => {
+          const cur = document.getElementById('demo-canvas')?.getAttribute('data-bib-canvas-img') || '';
+          return { ok: Boolean(cur && cur !== prev) };
+        },
+        canvasBefore,
+        8000
+      );
+
+      await frame.locator('#text-in').fill('hello');
+      await frame.evaluate(() => {
+        const ce = document.getElementById('ce-in');
+        if (ce) {
+          ce.textContent = 'rich';
+          ce.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+      await frame.locator('#role-sel').selectOption('admin');
+      await frame.locator('#agree-cb').check();
+
+      const formOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('form-out')?.textContent === 'text=hello|ce=rich|role=admin|cb=true',
+          val: document.getElementById('form-out')?.textContent,
+        }),
+        null,
+        8000
+      );
+
+      await frame.locator('#hover-trigger').hover();
+      const hoverOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: Boolean(document.getElementById('hover-panel')?.classList.contains('open')) }),
+        null,
+        8000
+      );
+
+      await frame.evaluate(() => {
+        const sb = document.getElementById('scroll-box');
+        if (sb) {
+          sb.scrollTop = 150;
+          sb.dispatchEvent(new Event('scroll', { bubbles: false }));
+        }
+      });
+      const scrollOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('scroll-pos')?.textContent === '150' }),
+        null,
+        8000
+      );
+
+      await frame.locator('#popup-btn').click();
+      const popupOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('p2-title')?.textContent === 'Page Two Loaded' }),
+        null,
+        10_000
+      );
+
+      const passed = shadowOk.ok && canvasOk.ok && formOk.ok && hoverOk.ok && scrollOk.ok && popupOk.ok;
+      record(
+        'Scenario 2: Shadow DOM + Canvas + Forms/CE + Hover + Inner Scroll + Popup',
+        passed,
+        `shadow=${shadowOk.ok}, canvas=${canvasOk.ok}, form=${formOk.ok}(${formOk.val}), hover=${hoverOk.ok}, scroll=${scrollOk.ok}, popup=${popupOk.ok}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 3: Native back(), forward(), reload()
+    // =========================================================================
+    {
+      const canBack = await page.evaluate(() => window.__bib.canGoBack);
+      await page.evaluate(() => window.__bib.back());
+      const backOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('title')?.textContent === 'Features Page' }),
+        null,
+        10_000
+      );
+      const canFwd = await page.evaluate(() => window.__bib.canGoForward);
+      await page.evaluate(() => window.__bib.forward());
+      const fwdOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('p2-title')?.textContent === 'Page Two Loaded' }),
+        null,
+        10_000
+      );
+      await page.evaluate(() => window.__bib.reload());
+      await page.waitForTimeout(500);
+      const reloadOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('p2-title')?.textContent === 'Page Two Loaded' }),
+        null,
+        8000
+      );
+
+      const passed = canBack && backOk.ok && canFwd && fwdOk.ok && reloadOk.ok;
+      record(
+        'Scenario 3: Native Back / Forward / Reload',
+        passed,
+        `canBack=${canBack}, back=${backOk.ok}, canFwd=${canFwd}, fwd=${fwdOk.ok}, reload=${reloadOk.ok}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 4: Nested Interactive Iframes (XFO DENY inside XFO DENY)
+    // =========================================================================
+    {
+      await page.evaluate((u) => window.__bib.navigate(u), `${origin}/target/nested-host`);
+      const childLoaded = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const srcdoc = document.getElementById('child-xfo')?.getAttribute('srcdoc') || '';
+          return { ok: srcdoc.includes('Nested XFO Child') };
+        },
+        null,
+        10_000
+      );
+
+      const frame = await getMirrorFrame(page, '#vp1');
+      await frame.frameLocator('#child-xfo').locator('#nested-btn').click();
+      const clickedOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const srcdoc = document.getElementById('child-xfo')?.getAttribute('srcdoc') || '';
+          return { ok: srcdoc.includes('>1<') };
+        },
+        null,
+        10_000
+      );
+
+      const passed = childLoaded.ok && clickedOk.ok;
+      record(
+        'Scenario 4: Nested Interactive XFO-Blocked Iframe',
+        passed,
+        `loaded=${childLoaded.ok}, innerClick=${clickedOk.ok}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 5: Sudden WS Drop & Seamless Auto-Reconnect (resumed=true)
+    // =========================================================================
+    {
+      await page.evaluate((u) => window.__bib.navigate(u), `${origin}/target/storage`);
+      await waitForMirror(page, '#vp1', () => ({ ok: Boolean(document.getElementById('inc-btn')) }), null, 10_000);
+
+      const frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#inc-btn').click();
+      await page.waitForTimeout(200);
+      await frame.locator('#inc-btn').click();
+      await page.waitForTimeout(200);
+      await frame.locator('#inc-btn').click();
+
+      const count3 = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('counter')?.textContent === '3' }),
+        null,
+        8000
+      );
+
+      const sidBefore = await page.evaluate(() => window.__bib.sessionId);
+      await page.evaluate(() => window.__bib.disconnect({ keepSessionAlive: true, autoReconnect: true }));
+      await page.waitForFunction(
+        () => window.__bib.status === 'ready' && window.__bib.resumedCount >= 1,
+        null,
+        { timeout: 10_000 }
+      );
+      const sidAfter = await page.evaluate(() => window.__bib.sessionId);
+      const countAfterDrop = await frame.evaluate(() => document.getElementById('counter')?.textContent);
+
+      await frame.locator('#inc-btn').click();
+      const count4 = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('counter')?.textContent === '4' }),
+        null,
+        8000
+      );
+
+      const passed = count3.ok && sidBefore === sidAfter && countAfterDrop === '3' && count4.ok;
+      record(
+        'Scenario 5: WebSocket Drop & Seamless Auto-Reconnect',
+        passed,
+        `sidSame=${sidBefore === sidAfter}, counterAfterDrop=${countAfterDrop}, counterAfterClick=${count4.ok}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 6: PortableUserContext Export -> Fresh Session Restore (HttpOnly + LS + SS)
+    // =========================================================================
+    {
+      const frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#login-btn').click();
+      const loggedIn = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('auth-state')?.textContent === 'httpOnly=secret_42|ls=Alice|ss=ss_Alice',
+          val: document.getElementById('auth-state')?.textContent,
+        }),
+        null,
+        8000
+      );
+
+      const oldSid = await page.evaluate(() => window.__bib.sessionId);
+      const exported = await page.evaluate(() => window.__bib.exportContext());
+      const hasHttpOnlyCookie = Boolean(
+        exported &&
+          exported.storageState.cookies.some((c) => c.name === 'bib_http_only' && c.value === 'secret_42' && c.httpOnly)
+      );
+
+      const importedOk = await page.evaluate(
+        (ctx) => window.__bib.importContext(ctx, { freshSession: true, navigateToLastUrl: true }),
+        exported
+      );
+      const newSid = await page.evaluate(() => window.__bib.sessionId);
+
+      const restored = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('auth-state')?.textContent === 'httpOnly=secret_42|ls=Alice|ss=ss_Alice',
+          val: document.getElementById('auth-state')?.textContent,
+        }),
+        null,
+        10_000
+      );
+
+      const passed =
+        loggedIn.ok &&
+        isValidPortableContext(exported) &&
+        hasHttpOnlyCookie &&
+        importedOk &&
+        newSid !== oldSid &&
+        restored.ok;
+      record(
+        'Scenario 6: Portable Context (HttpOnly Cookie + LS + SS) Across Fresh Session',
+        passed,
+        `httpOnlyCookie=${hasHttpOnlyCookie}, newSession=${oldSid}->${newSid}, restored="${restored.val || ''}"`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 7: Server validateUrl Policy & Server-Side exportSessionContext
+    // =========================================================================
+    {
+      const sid = await page.evaluate(() => window.__bib.sessionId);
+      const serverExported = await bib.exportSessionContext(sid);
+      const serverExportValid = Boolean(serverExported && isValidPortableContext(serverExported));
+
+      await page.evaluate((u) => {
+        window.__errors = [];
+        window.__bib.navigate(u);
+      }, `${origin}/target/blocked`);
+
+      await page.waitForFunction(() => window.__errors.some((e) => e.code === 'URL_BLOCKED'), null, { timeout: 6000 });
+      const blockedErr = await page.evaluate(() => window.__errors.find((e) => e.code === 'URL_BLOCKED'));
+
+      const passed = serverExportValid && Boolean(blockedErr);
+      record(
+        'Scenario 7: Server validateUrl Guard & Programmatic Server Export',
+        passed,
+        `serverExportValid=${serverExportValid}, blockedCode=${blockedErr?.code}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 8: Parallel Multi-Session Isolation & Clean Teardown
+    // =========================================================================
+    {
+      const sid1 = await page.evaluate(() => window.__bib.sessionId);
+      await page.evaluate((u) => {
+        window.__bib2 = new window.__BibClient({
+          endpoint: '/__bib_ws__',
+          initialUrl: u,
+          heartbeatIntervalMs: 0,
+        });
+        window.__bib2.mount(document.getElementById('vp2'));
+      }, `${origin}/target/storage`);
+
+      await page.waitForFunction(() => window.__bib2 && window.__bib2.status === 'ready', null, { timeout: 15_000 });
+      const sid2 = await page.evaluate(() => window.__bib2.sessionId);
+
+      // Session 2 MUST be completely isolated from Session 1's HttpOnly cookie & localStorage
+      const isolated = await waitForMirror(
+        page,
+        '#vp2',
+        () => ({
+          ok: document.getElementById('auth-state')?.textContent === 'httpOnly=|ls=|ss=',
+          val: document.getElementById('auth-state')?.textContent,
+        }),
+        null,
+        10_000
+      );
+
+      const statsBeforeDestroy = bib.getStats();
+      await page.evaluate(() => {
+        window.__bib.destroy();
+        window.__bib2.destroy();
+      });
+      await page.waitForTimeout(400);
+      const statsAfterDestroy = bib.getStats();
+
+      const passed =
+        sid1 !== sid2 &&
+        isolated.ok &&
+        statsBeforeDestroy.activeSessions === 2 &&
+        statsAfterDestroy.activeSessions === 0 &&
+        pageErrors.length === 0;
+      record(
+        'Scenario 8: Parallel Multi-Session Isolation & Clean Teardown',
+        passed,
+        `sid1!=sid2(${sid1 !== sid2}), isolated="${isolated.val}", active=${statsBeforeDestroy.activeSessions}->${statsAfterDestroy.activeSessions}, pageErrors=${pageErrors.length}`
+      );
+    }
+  } finally {
+    await browser.close();
+    detach();
+    await bib.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+  }
+
+  console.log('\n================ E2E SUMMARY ================');
+  const passedCount = results.filter((r) => r.passed).length;
+  console.log(`Passed: ${passedCount}/${results.length}`);
+  if (pageErrors.length > 0) console.error('Page errors:', pageErrors);
+  if (passedCount !== results.length) process.exit(1);
+}
+
+run().catch((err) => {
+  console.error('Fatal E2E error:', err);
+  process.exit(1);
+});
