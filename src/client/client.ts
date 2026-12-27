@@ -3,6 +3,8 @@ import {
   type BibConnectionStatus,
   type BibDownloadEvent,
   type BibLogLevel,
+  type BibPopupEvent,
+  type BibPopupPolicy,
   type BibStreamStats,
   type ClientToServerMessage,
   type PortableUserContext,
@@ -34,6 +36,11 @@ export interface BibClientOptions {
   sessionId?: string;
   /** Initial server media-blocking preference (defaults to server setting). */
   blockServerMedia?: boolean;
+  /**
+   * Controls how new tabs/popups (`window.open`, `target="_blank"`) are handled:
+   * `'same-page'` (default), `'notify-only'`, or `'block'`.
+   */
+  popupPolicy?: BibPopupPolicy;
   /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
   autoReconnect?: boolean;
   /** Base backoff delay (in ms) before the first reconnect attempt. Defaults to `400`. */
@@ -67,6 +74,7 @@ export interface BibClientEventMap {
   load: { url: string; title: string; isNavigation: boolean };
   history: { canGoBack: boolean; canGoForward: boolean };
   stats: BibStreamStats;
+  popup: BibPopupEvent;
   download: BibDownloadEvent;
   context: {
     action: 'exported' | 'imported';
@@ -413,7 +421,7 @@ export class BibClient {
     this.send({ type: 'resize', width, height });
   }
 
-  setOptions(options: { blockServerMedia?: boolean }): void {
+  setOptions(options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }): void {
     this.send({ type: 'set_options', ...options });
   }
 
@@ -684,8 +692,20 @@ export class BibClient {
           }
         }
 
-        if (typeof this.options.blockServerMedia === 'boolean' && this.options.blockServerMedia !== msg.blockServerMedia) {
-          ws.send(JSON.stringify({ type: 'set_options', blockServerMedia: this.options.blockServerMedia }));
+        if (
+          (typeof this.options.blockServerMedia === 'boolean' &&
+            this.options.blockServerMedia !== msg.blockServerMedia) ||
+          (this.options.popupPolicy && this.options.popupPolicy !== msg.popupPolicy)
+        ) {
+          ws.send(
+            JSON.stringify({
+              type: 'set_options',
+              ...(typeof this.options.blockServerMedia === 'boolean'
+                ? { blockServerMedia: this.options.blockServerMedia }
+                : {}),
+              ...(this.options.popupPolicy ? { popupPolicy: this.options.popupPolicy } : {}),
+            })
+          );
         }
 
         if (msg.resumed) {
@@ -782,6 +802,11 @@ export class BibClient {
           this.importResolvers.get(msg.requestId)!(msg.ok);
           this.importResolvers.delete(msg.requestId);
         }
+        return;
+      }
+
+      case 'popup': {
+        this.emit('popup', { url: msg.url, policy: msg.policy, adopted: msg.adopted });
         return;
       }
 

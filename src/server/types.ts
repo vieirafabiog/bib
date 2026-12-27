@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { PortableUserContext } from '../protocol/index.js';
+import type { BibPopupPolicy, PortableUserContext } from '../protocol/index.js';
 
 /**
  * Minimal structural subset of Node's `http.Server` / `https.Server` accepted
@@ -40,6 +40,7 @@ export type BibSessionLifecycleEvent =
   | { type: 'resumed'; sessionId: string }
   | { type: 'disconnected'; sessionId: string; graceMs: number }
   | { type: 'navigated'; sessionId: string; url: string }
+  | { type: 'popup'; sessionId: string; url: string; policy: BibPopupPolicy; adopted: boolean }
   | { type: 'context_exported'; sessionId: string; cookieCount: number; originCount: number }
   | { type: 'context_imported'; sessionId: string; cookieCount: number; originCount: number }
   | { type: 'destroyed'; sessionId: string; reason: 'client' | 'grace_expired' | 'idle' | 'api' | 'shutdown' };
@@ -71,6 +72,20 @@ export interface BibServerOptions {
    * browser fetches the real assets directly via `assetPath`.
    */
   blockServerMedia?: boolean;
+  /**
+   * Controls how new tabs and popups (`target="_blank"`, `window.open`,
+   * `<form target="_blank">`) are handled. Defaults to `'same-page'`.
+   */
+  popupPolicy?: BibPopupPolicy;
+  /**
+   * Optional per-popup policy hook invoked when a remote page opens a new tab.
+   * Return a `BibPopupPolicy` to override the session's default for this popup.
+   */
+  onPopup?: (info: {
+    sessionId: string;
+    url: string;
+    policy: BibPopupPolicy;
+  }) => BibPopupPolicy | void | Promise<BibPopupPolicy | void>;
   /**
    * How long (in ms) a disconnected session stays alive waiting for the client
    * to reconnect with `?sid=<sessionId>`. Defaults to `120_000` (2 minutes).

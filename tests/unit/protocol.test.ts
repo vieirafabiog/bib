@@ -101,10 +101,14 @@ describe('bib/protocol — Wire message guards', () => {
     expect(BIB_PROTOCOL_VERSION).toBe(1);
     expect(isServerMessage({ type: 'pong', ts: 123 })).toBe(true);
     expect(isServerMessage({ type: 'ready', sessionId: 's1' })).toBe(true);
+    expect(isServerMessage({ type: 'popup', url: 'https://example.com', policy: 'same-page', adopted: true })).toBe(
+      true
+    );
     expect(isServerMessage({ type: 'unknown_event' })).toBe(false);
     expect(isServerMessage(null)).toBe(false);
 
     expect(isClientMessage({ type: 'navigate', url: 'https://example.com' })).toBe(true);
+    expect(isClientMessage({ type: 'set_options', popupPolicy: 'notify-only' })).toBe(true);
     expect(isClientMessage({ type: 'export_context' })).toBe(true);
     expect(isClientMessage({ type: 'pong' })).toBe(false);
     expect(isClientMessage('navigate')).toBe(false);

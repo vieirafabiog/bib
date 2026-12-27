@@ -289,8 +289,18 @@ export async function serializeFrameRecursive(
             clone.setAttribute('data-bib-href', href);
             clone.setAttribute('href', 'javascript:void(0)');
           }
+          const targetAttr = clone.getAttribute('target');
+          if (targetAttr) {
+            clone.setAttribute('data-bib-target', targetAttr);
+            clone.removeAttribute('target');
+          }
         } else if (tag === 'form') {
           clone.removeAttribute('action');
+          const targetAttr = clone.getAttribute('target');
+          if (targetAttr) {
+            clone.setAttribute('data-bib-target', targetAttr);
+            clone.removeAttribute('target');
+          }
         } else if (tag === 'iframe') {
           const marker = clone.getAttribute('data-bib-child-frame');
           clone.removeAttribute('src');

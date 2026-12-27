@@ -354,6 +354,11 @@ client.destroy();`}
                 <td>Back/forward availability changed</td>
               </tr>
               <tr>
+                <td><code>popup</code></td>
+                <td><code>{'{ url, policy, adopted }'}</code></td>
+                <td>A new tab or popup redirect was captured or blocked</td>
+              </tr>
+              <tr>
                 <td><code>download</code></td>
                 <td><code>{'{ filename, url }'}</code></td>
                 <td>The remote page triggered a file download</td>
@@ -511,6 +516,98 @@ if (saved) {
     ),
   },
   {
+    id: 'popups-redirects',
+    group: 'Guides',
+    title: 'Popups & New-Tab Redirects',
+    lead: 'Capture target="_blank", POST login forms, and OAuth popups inside the same viewport.',
+    keywords: 'popup new tab target blank window open post login sso oauth redirect popupPolicy onPopup',
+    render: () => (
+      <>
+        <p>
+          Many corporate portals and SSO logins force a new browser tab or popup window right after
+          authentication — through <code>target=&quot;_blank&quot;</code> links,{' '}
+          <code>&lt;form method=&quot;POST&quot; target=&quot;_blank&quot;&gt;</code> submissions,
+          delayed <code>window.open(&apos;about:blank&apos;)</code> redirects, or self-closing OAuth
+          popups.
+        </p>
+
+        <h2>Same-page adoption (default)</h2>
+        <p>
+          With <code>popupPolicy: &apos;same-page&apos;</code> (the default), <code>bib</code>{' '}
+          promotes the real Chromium popup page directly into the active viewport instead of closing
+          it and calling <code>goto()</code>. That keeps every redirect pattern working:
+        </p>
+        <ul>
+          <li>
+            <strong>POST new-tab logins:</strong> Form bodies submitted to{' '}
+            <code>target=&quot;_blank&quot;</code> reach the destination intact.
+          </li>
+          <li>
+            <strong>Delayed JS redirects:</strong> Empty <code>about:blank</code> popups stay hidden
+            until the target page renders.
+          </li>
+          <li>
+            <strong>Self-closing OAuth popups:</strong> <code>window.opener</code> stays alive so{' '}
+            <code>postMessage</code> handshakes complete, and when the popup calls{' '}
+            <code>window.close()</code>, <code>bib</code> restores the opener automatically.
+          </li>
+          <li>
+            <strong>Natural Back navigation:</strong> Calling <code>back()</code> at the start of an
+            adopted tab closes it and returns to the opener page.
+          </li>
+        </ul>
+
+        <h2>Available policies</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Policy</th>
+                <th>Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>&apos;same-page&apos;</code></td>
+                <td>Default. Adopts the new tab into the current viewport on the session page stack.</td>
+              </tr>
+              <tr>
+                <td><code>&apos;notify-only&apos;</code></td>
+                <td>Closes the server popup, keeps the current page active, and emits a <code>popup</code> event with the target URL so your UI can decide what to do (for example, opening another custom tab).</td>
+              </tr>
+              <tr>
+                <td><code>&apos;block&apos;</code></td>
+                <td>Closes the server popup immediately, keeps the current page active, and notifies listeners that it was blocked.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Configuring on the server and client</h2>
+        <CodeBlock
+          label="server.ts"
+          code={`const bib = createBibServer({
+  popupPolicy: 'same-page',
+  onPopup({ url }) {
+    if (url.includes('ads.example')) return 'block';
+    return 'same-page';
+  },
+});`}
+        />
+        <CodeBlock
+          label="PortalViewport.tsx"
+          code={`<BibViewport
+  url="https://portal.company.internal/"
+  popupPolicy="same-page"
+  onPopup={({ url, policy, adopted }) => {
+    console.log('New tab captured:', url, policy, adopted);
+  }}
+/>`}
+        />
+      </>
+    ),
+  },
+  {
     id: 'reconnection',
     group: 'Guides',
     title: 'Reconnection & Reliability',
@@ -616,12 +713,14 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>assetPath</code></td><td><code>&apos;/__bib_asset__&apos;</code></td><td>Authenticated asset streaming path</td></tr>
               <tr><td><code>executablePath</code></td><td>auto</td><td>Custom Chrome/Chromium binary path</td></tr>
               <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG on server</td></tr>
+              <tr><td><code>popupPolicy</code></td><td><code>&apos;same-page&apos;</code></td><td>How new-tab redirects (<code>target=&quot;_blank&quot;</code>, <code>window.open</code>) are handled</td></tr>
               <tr><td><code>disconnectGraceMs</code></td><td><code>120000</code></td><td>Time (ms) to keep session alive on WS drop</td></tr>
               <tr><td><code>idleTimeoutMs</code></td><td><code>1800000</code></td><td>Inactivity reaper timeout in ms (<code>0</code> disables)</td></tr>
               <tr><td><code>maxSessions</code></td><td><code>50</code></td><td>Maximum concurrent Chromium contexts</td></tr>
               <tr><td><code>authorizeUpgrade</code></td><td>—</td><td>Auth gate run before accepting a WS upgrade</td></tr>
               <tr><td><code>validateUrl</code></td><td>—</td><td>URL allow/deny policy for navigations &amp; assets</td></tr>
               <tr><td><code>resolveInitialContext</code></td><td>—</td><td>Pre-hydrate new sessions with saved user context</td></tr>
+              <tr><td><code>onPopup</code></td><td>—</td><td>Optional per-URL override hook for new-tab / popup requests</td></tr>
               <tr><td><code>onSessionEvent</code></td><td>—</td><td>Lifecycle observer for logging and metrics</td></tr>
             </tbody>
           </table>
@@ -641,6 +740,7 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>endpoint</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>Relative path or full <code>ws://</code>/<code>wss://</code> URL</td></tr>
               <tr><td><code>initialUrl</code></td><td>—</td><td>URL opened automatically on first connect</td></tr>
               <tr><td><code>initialContext</code></td><td>—</td><td>Saved context imported on first fresh connect</td></tr>
+              <tr><td><code>popupPolicy</code></td><td>server default</td><td>Override popup policy (<code>&apos;same-page&apos;</code>, <code>&apos;notify-only&apos;</code>, <code>&apos;block&apos;</code>)</td></tr>
               <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>
               <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
               <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>

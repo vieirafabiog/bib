@@ -41,12 +41,14 @@ const HOST_HTML = `<!doctype html>
     import { BibClient } from '/bib-client.js';
     window.__BibClient = BibClient;
     window.__errors = [];
+    window.__popups = [];
     window.__bib = new BibClient({
       endpoint: '/__bib_ws__',
       reconnectBaseDelayMs: 250,
       heartbeatIntervalMs: 5000,
     });
     window.__bib.on('error', (err) => window.__errors.push(err));
+    window.__bib.on('popup', (ev) => window.__popups.push(ev));
     window.__bib.mount(document.getElementById('vp1'));
   </script>
 </body>
@@ -161,6 +163,61 @@ const PAGE2_HTML = `<!doctype html>
 <html>
 <head><title>Page Two</title></head>
 <body><h1 id="p2-title">Page Two Loaded</h1></body>
+</html>`;
+
+const POPUP_LAB_HTML = `<!doctype html>
+<html>
+<head><title>Popup & Login Redirect Lab</title></head>
+<body>
+  <h1 id="popup-lab-title">Popup Lab</h1>
+  <a id="blank-link" href="/target/page2" target="_blank">Open Blank Link</a>
+
+  <form id="post-blank-form" method="POST" action="/target/post-login-landing" target="_blank">
+    <input type="hidden" name="token" value="sso_999" />
+    <button id="post-blank-submit" type="submit">Login POST New Tab</button>
+  </form>
+
+  <button id="delayed-popup-btn">Delayed Redirect Popup</button>
+  <button id="oauth-popup-btn">OAuth Self-Closing Popup</button>
+  <div id="oauth-result">pending</div>
+
+  <script>
+    window.addEventListener('message', (e) => {
+      if (e.data === 'oauth_done') {
+        document.getElementById('oauth-result').textContent = 'oauth_done';
+      }
+    });
+    document.getElementById('delayed-popup-btn').addEventListener('click', () => {
+      const w = window.open('about:blank', '_blank');
+      setTimeout(() => {
+        if (w) w.location.href = '/target/delayed-dest';
+      }, 450);
+    });
+    document.getElementById('oauth-popup-btn').addEventListener('click', () => {
+      window.open('/target/oauth-callback', '_blank');
+    });
+  </script>
+</body>
+</html>`;
+
+const DELAYED_DEST_HTML = `<!doctype html>
+<html>
+<head><title>Delayed Destination</title></head>
+<body><h1 id="delayed-title">Delayed Redirect Succeeded</h1></body>
+</html>`;
+
+const OAUTH_CALLBACK_HTML = `<!doctype html>
+<html>
+<head><title>OAuth Callback</title></head>
+<body>
+  <p>Completing sign-in...</p>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage('oauth_done', '*');
+    }
+    setTimeout(() => window.close(), 180);
+  </script>
+</body>
 </html>`;
 
 const NESTED_HOST_HTML = `<!doctype html>
@@ -297,6 +354,35 @@ async function run() {
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
       res.end(PAGE2_HTML);
+      return;
+    }
+    if (pathname === '/target/popup-lab') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(POPUP_LAB_HTML);
+      return;
+    }
+    if (pathname === '/target/post-login-landing') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.end(`<!doctype html><html><head><title>SSO App</title></head><body><h1 id="sso-landing">POST OK: ${body}</h1></body></html>`);
+      });
+      return;
+    }
+    if (pathname === '/target/delayed-dest') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(DELAYED_DEST_HTML);
+      return;
+    }
+    if (pathname === '/target/oauth-callback') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(OAUTH_CALLBACK_HTML);
       return;
     }
     if (pathname === '/target/nested-host') {
@@ -710,7 +796,162 @@ async function run() {
     }
 
     // =========================================================================
-    // Scenario 8: Parallel Multi-Session Isolation & Clean Teardown
+    // Scenario 8: New-Tab Redirects & Configurable Popup Policies
+    //   (a) <a target="_blank"> + back() to opener
+    //   (b) <form method="POST" target="_blank"> preserving POST payload
+    //   (c) Delayed window.open('about:blank') -> JS redirect
+    //   (d) Self-closing OAuth popup messaging window.opener + auto-restore
+    //   (e) popupPolicy='notify-only' keeps opener active and fires popup event
+    // =========================================================================
+    {
+      await page.evaluate((u) => {
+        window.__popups = [];
+        window.__bib.setOptions({ popupPolicy: 'same-page' });
+        window.__bib.navigate(u);
+      }, `${origin}/target/popup-lab`);
+      {
+        const labLoaded = await waitForMirror(
+          page,
+          '#vp1',
+          () => ({ ok: document.getElementById('popup-lab-title')?.textContent === 'Popup Lab', html: document.body.innerHTML }),
+          null,
+          10_000
+        );
+        if (!labLoaded.ok) {
+          const dbg = await page.evaluate(() => ({ status: window.__bib.status, url: window.__bib.url, errs: window.__errors }));
+          throw new Error(`Popup lab failed to load: ${JSON.stringify(dbg)} html=${labLoaded.html}`);
+        }
+      }
+
+      // (a) <a target="_blank"> adopted in same viewport + Back returns to opener
+      let frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#blank-link').click();
+      const blankLinkOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('p2-title')?.textContent === 'Page Two Loaded' }),
+        null,
+        10_000
+      );
+      const blankEventOk = await page.evaluate(() =>
+        window.__popups.some((p) => p.adopted === true && p.policy === 'same-page' && p.url.includes('/target/page2'))
+      );
+      await page.evaluate(() => window.__bib.back());
+      const backToOpenerOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('popup-lab-title')?.textContent === 'Popup Lab' }),
+        null,
+        10_000
+      );
+
+      // (b) <form method="POST" target="_blank"> preserves POST body in adopted page!
+      frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#post-blank-submit').click();
+      const postBlankOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('sso-landing')?.textContent === 'POST OK: token=sso_999',
+          val: document.getElementById('sso-landing')?.textContent,
+        }),
+        null,
+        10_000
+      );
+      await page.evaluate(() => window.__bib.back());
+      {
+        const labLoaded = await waitForMirror(
+          page,
+          '#vp1',
+          () => ({ ok: document.getElementById('popup-lab-title')?.textContent === 'Popup Lab', html: document.body.innerHTML }),
+          null,
+          10_000
+        );
+        if (!labLoaded.ok) {
+          const dbg = await page.evaluate(() => ({ status: window.__bib.status, url: window.__bib.url, errs: window.__errors }));
+          throw new Error(`Popup lab failed to load: ${JSON.stringify(dbg)} html=${labLoaded.html}`);
+        }
+      }
+
+      // (c) Delayed window.open('about:blank') -> JS redirect after 450ms
+      frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#delayed-popup-btn').click();
+      const delayedOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('delayed-title')?.textContent === 'Delayed Redirect Succeeded' }),
+        null,
+        10_000
+      );
+      await page.evaluate(() => window.__bib.back());
+      {
+        const labLoaded = await waitForMirror(
+          page,
+          '#vp1',
+          () => ({ ok: document.getElementById('popup-lab-title')?.textContent === 'Popup Lab', html: document.body.innerHTML }),
+          null,
+          10_000
+        );
+        if (!labLoaded.ok) {
+          const dbg = await page.evaluate(() => ({ status: window.__bib.status, url: window.__bib.url, errs: window.__errors }));
+          throw new Error(`Popup lab failed to load: ${JSON.stringify(dbg)} html=${labLoaded.html}`);
+        }
+      }
+
+      // (d) Self-closing OAuth popup messages window.opener and auto-restores opener
+      frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#oauth-popup-btn').click();
+      const oauthOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('oauth-result')?.textContent === 'oauth_done',
+          val: document.getElementById('oauth-result')?.textContent,
+        }),
+        null,
+        10_000
+      );
+
+      // (e) popupPolicy='notify-only' keeps opener active and reports popup event
+      await page.evaluate(() => {
+        window.__popups = [];
+        window.__bib.setOptions({ popupPolicy: 'notify-only' });
+      });
+      await page.waitForTimeout(150);
+      frame = await getMirrorFrame(page, '#vp1');
+      await frame.locator('#blank-link').click();
+      await page.waitForFunction(
+        () => window.__popups.some((p) => p.policy === 'notify-only' && p.adopted === false),
+        null,
+        { timeout: 8000 }
+      );
+      const notifyOnlyEventOk = await page.evaluate(() =>
+        window.__popups.some(
+          (p) => p.policy === 'notify-only' && p.adopted === false && p.url.includes('/target/page2')
+        )
+      );
+      const stayedOnOpenerOk = await frame.evaluate(
+        () => document.getElementById('popup-lab-title')?.textContent === 'Popup Lab'
+      );
+
+      const passed =
+        blankLinkOk.ok &&
+        blankEventOk &&
+        backToOpenerOk.ok &&
+        postBlankOk.ok &&
+        delayedOk.ok &&
+        oauthOk.ok &&
+        notifyOnlyEventOk &&
+        stayedOnOpenerOk;
+      record(
+        'Scenario 8: New-Tab Redirects (target=_blank, POST _blank, delayed about:blank, OAuth close, notify-only)',
+        passed,
+        `blank=${blankLinkOk.ok}/${blankEventOk}, back=${backToOpenerOk.ok}, postBlank=${postBlankOk.ok}(${postBlankOk.val || ''}), delayed=${delayedOk.ok}, oauth=${oauthOk.ok}(${oauthOk.val || ''}), notifyOnly=${notifyOnlyEventOk}/${stayedOnOpenerOk}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 9: Parallel Multi-Session Isolation & Clean Teardown
     // =========================================================================
     {
       const sid1 = await page.evaluate(() => window.__bib.sessionId);
@@ -753,7 +994,7 @@ async function run() {
         statsAfterDestroy.activeSessions === 0 &&
         pageErrors.length === 0;
       record(
-        'Scenario 8: Parallel Multi-Session Isolation & Clean Teardown',
+        'Scenario 9: Parallel Multi-Session Isolation & Clean Teardown',
         passed,
         `sid1!=sid2(${sid1 !== sid2}), isolated="${isolated.val}", active=${statsBeforeDestroy.activeSessions}->${statsAfterDestroy.activeSessions}, pageErrors=${pageErrors.length}`
       );

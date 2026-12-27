@@ -19,6 +19,32 @@ export type BibConnectionStatus =
 export type BibLogLevel = 'info' | 'warn' | 'error';
 
 /**
+ * Controls how `bib/server` handles new tabs / popups opened by a remote page
+ * (`window.open`, `<a target="_blank">`, `<form target="_blank">`).
+ *
+ * - `'same-page'` (default): Adopts the new tab as the active page inside the
+ *   same viewport, preserving POST form payloads, delayed `about:blank`
+ *   redirects, and `window.opener` handshakes (auto-returning if an OAuth popup
+ *   closes itself).
+ * - `'notify-only'`: Keeps the current page active, closes the server popup,
+ *   and emits a `popup` event with the target URL so your host app can open a
+ *   custom tab or handle it directly.
+ * - `'block'`: Closes the popup immediately and notifies listeners with
+ *   `adopted: false`.
+ */
+export type BibPopupPolicy = 'same-page' | 'notify-only' | 'block';
+
+/**
+ * Notification emitted when the remote page triggers a new tab or popup.
+ */
+export interface BibPopupEvent {
+  url: string;
+  policy: BibPopupPolicy;
+  /** `true` when the new tab was adopted into the current viewport (`same-page`). */
+  adopted: boolean;
+}
+
+/**
  * A single active stylesheet extracted from the server page's CSSOM.
  *
  * Sending stylesheets as a keyed list (rather than a single concatenated `<head>`
@@ -69,6 +95,13 @@ export type ServerToClientMessage =
       canGoBack: boolean;
       canGoForward: boolean;
       blockServerMedia: boolean;
+      popupPolicy: BibPopupPolicy;
+    }
+  | {
+      type: 'popup';
+      url: string;
+      policy: BibPopupPolicy;
+      adopted: boolean;
     }
   | {
       type: 'navigating';
@@ -165,7 +198,7 @@ export type ClientToServerMessage =
       context: PortableUserContext;
       navigateToLastUrl?: boolean;
     }
-  | { type: 'set_options'; blockServerMedia?: boolean }
+  | { type: 'set_options'; blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }
   | { type: 'ping'; ts: number }
   | { type: 'destroy' };
 
@@ -176,6 +209,7 @@ const SERVER_MESSAGE_TYPES = new Set<string>([
   'context_exported',
   'context_imported',
   'pong',
+  'popup',
   'download',
   'log',
   'error',

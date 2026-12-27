@@ -25,6 +25,8 @@ export {
   type BibConnectionStatus,
   type BibDownloadEvent,
   type BibLogLevel,
+  type BibPopupEvent,
+  type BibPopupPolicy,
   type BibStreamStats,
   type ClientToServerMessage,
   type SerializedStyleEntry,

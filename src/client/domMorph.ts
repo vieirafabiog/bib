@@ -248,16 +248,24 @@ export function morphChildren(
 
     if (inKey && oldKeyed.has(inKey)) {
       const matched = oldKeyed.get(inKey)!;
-      oldKeyed.delete(inKey);
-      usedNodes.add(matched);
+      if (
+        matched.tagName === (incoming as Element).tagName &&
+        matched.namespaceURI === (incoming as Element).namespaceURI
+      ) {
+        oldKeyed.delete(inKey);
 
-      if (matched === cursor) {
-        cursor = cursor.nextSibling;
-      } else if (!nodeContainsActive(matched, activeEl)) {
-        parent.insertBefore(matched, cursor);
+        if (matched === cursor) {
+          cursor = cursor.nextSibling;
+        } else if (!nodeContainsActive(matched, activeEl)) {
+          parent.insertBefore(matched, cursor);
+        }
+        const liveNode = morphNode(matched, incoming, doc, activeEl);
+        usedNodes.add(liveNode);
+        continue;
       }
-      morphNode(matched, incoming, doc, activeEl);
-      continue;
+      // Same key but different tag/namespace (e.g. fresh page navigation resetting __bibNextId):
+      // do not reuse the old element — fall through to insert the new element cleanly.
+      oldKeyed.delete(inKey);
     }
 
     if (cursor && !usedNodes.has(cursor) && cursor.nodeType === incoming.nodeType) {
@@ -270,8 +278,8 @@ export function morphChildren(
       if (!cursorReserved && sameTag) {
         const target = cursor;
         cursor = cursor.nextSibling;
-        usedNodes.add(target);
-        morphNode(target, incoming, doc, activeEl);
+        const liveNode = morphNode(target, incoming, doc, activeEl);
+        usedNodes.add(liveNode);
         continue;
       }
     }
@@ -291,29 +299,31 @@ export function morphChildren(
 }
 
 /**
- * Incrementally patches an existing DOM node in place to match `incoming`.
+ * Incrementally patches an existing DOM node in place to match `incoming`,
+ * returning the live node now residing in the document (either `existing` or
+ * its replacement when nodeType/tagName/namespace changed).
  */
 export function morphNode(
   existing: Node,
   incoming: Node,
   doc: Document,
   activeEl: Element | null = getDeepActiveElement(doc)
-): void {
+): Node {
   if (existing.nodeType !== incoming.nodeType) {
     const imported = doc.importNode(incoming, true);
     existing.parentNode?.replaceChild(imported, existing);
     hydrateNewSubtree(imported, doc);
-    return;
+    return imported;
   }
 
   if (existing.nodeType === Node.TEXT_NODE || existing.nodeType === Node.COMMENT_NODE) {
     if (existing.nodeValue !== incoming.nodeValue) {
       existing.nodeValue = incoming.nodeValue;
     }
-    return;
+    return existing;
   }
 
-  if (existing.nodeType !== Node.ELEMENT_NODE) return;
+  if (existing.nodeType !== Node.ELEMENT_NODE) return existing;
 
   const oldEl = existing as Element;
   const newEl = incoming as Element;
@@ -322,7 +332,7 @@ export function morphNode(
     const imported = doc.importNode(newEl, true);
     oldEl.parentNode?.replaceChild(imported, oldEl);
     hydrateNewSubtree(imported, doc);
-    return;
+    return imported;
   }
 
   const tagLower = oldEl.tagName.toLowerCase();
@@ -358,7 +368,7 @@ export function morphNode(
       const nextVal = newEl.getAttribute('value') ?? '';
       if (inp.value !== nextVal) inp.value = nextVal;
     }
-    return;
+    return oldEl;
   }
 
   if (tagLower === 'textarea') {
@@ -368,16 +378,16 @@ export function morphNode(
         (oldEl as HTMLTextAreaElement).value = nextVal;
       }
     }
-    return;
+    return oldEl;
   }
 
   if (tagLower === 'canvas') {
     hydrateCanvas(oldEl);
-    return;
+    return oldEl;
   }
 
   // Nested <iframe> updates are handled solely via their `srcdoc` attribute diff
-  if (tagLower === 'iframe' || isFocusedEditable) return;
+  if (tagLower === 'iframe' || isFocusedEditable) return oldEl;
 
   const shadowTpl = findDirectShadowTemplate(newEl);
   if (shadowTpl) {
@@ -397,4 +407,6 @@ export function morphNode(
       (oldEl as HTMLSelectElement).value = selVal;
     }
   }
+
+  return oldEl;
 }

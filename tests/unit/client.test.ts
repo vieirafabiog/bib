@@ -135,6 +135,21 @@ describe('bib/client — Zero-flicker DOM morphing & head style reconciliation',
     expect(host.shadowRoot?.querySelector('[data-bib-id="f0_3"]')).toBe(shadowBtn);
     expect(shadowBtn?.textContent).toBe('1');
   });
+
+  it('replaces keyed nodes cleanly when tag names change across page navigations', () => {
+    const doc = createHtmlDoc(
+      '<h1 data-bib-id="f0_5">Old</h1><div data-bib-id="f0_6">Div</div><button data-bib-id="f0_7">Btn</button>'
+    );
+    const tpl = doc.createElement('template');
+    tpl.innerHTML =
+      '<h1 data-bib-id="f0_5">New</h1><a id="link" data-bib-id="f0_6" href="#">Link</a><form id="frm" data-bib-id="f0_7"><button>Go</button></form>';
+    morphChildren(doc.body, tpl.content, doc, null);
+
+    expect(doc.querySelector('h1')?.textContent).toBe('New');
+    expect(doc.getElementById('link')?.tagName).toBe('A');
+    expect(doc.getElementById('frm')?.tagName).toBe('FORM');
+    expect(doc.body.children.length).toBe(3);
+  });
 });
 
 describe('bib/client — Headless BibClient lifecycle, reconnect & context export/import', () => {
@@ -147,10 +162,12 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
 
     const loads: Array<{ url: string; title: string }> = [];
     const statuses: string[] = [];
+    const popups: Array<{ url: string; policy: string; adopted: boolean }> = [];
 
     const client = new BibClient({
       endpoint: 'ws://localhost:3000/__bib_ws__',
       initialUrl: 'https://example.com/',
+      popupPolicy: 'same-page',
       reconnectBaseDelayMs: 200,
       heartbeatIntervalMs: 0,
       WebSocket: MockWebSocket as unknown as typeof WebSocket,
@@ -158,6 +175,7 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
 
     client.on('status', (e) => statuses.push(e.status));
     client.on('load', (e) => loads.push({ url: e.url, title: e.title }));
+    client.on('popup', (e) => popups.push(e));
 
     client.mount(container);
 
@@ -178,11 +196,25 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
       canGoBack: false,
       canGoForward: false,
       blockServerMedia: true,
+      popupPolicy: 'same-page',
     });
 
     expect(client.status).toBe('ready');
     expect(client.sessionId).toBe('bib_sess_1');
     expect(ws1.sent).toContainEqual({ type: 'navigate', url: 'https://example.com/' });
+
+    // Popup event notification & dynamic policy switching
+    ws1.receive({
+      type: 'popup',
+      url: 'https://app.example.com/after-login',
+      policy: 'same-page',
+      adopted: true,
+    });
+    expect(popups).toEqual([
+      { url: 'https://app.example.com/after-login', policy: 'same-page', adopted: true },
+    ]);
+    client.setOptions({ popupPolicy: 'notify-only' });
+    expect(ws1.sent).toContainEqual({ type: 'set_options', popupPolicy: 'notify-only' });
 
     ws1.receive({
       type: 'snapshot',
@@ -239,6 +271,7 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
       canGoBack: true,
       canGoForward: false,
       blockServerMedia: true,
+      popupPolicy: 'same-page',
     });
 
     expect(client.status).toBe('ready');

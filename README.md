@@ -37,6 +37,7 @@ Headless browser-in-browser library for Node.js and the web — focused on **low
   - [2. React (`bib/react`)](#2-react-bibreact)
   - [3. Vanilla JavaScript (`bib/client`)](#3-vanilla-javascript-bibclient)
 - [User Context Persistence](#user-context-persistence)
+- [New Tabs, Popups & Login Redirects](#new-tabs-popups--login-redirects)
 - [Reconnection and Fault Tolerance](#reconnection-and-fault-tolerance)
 - [Security and Access Control](#security-and-access-control)
 - [Low-RAM Server Optimization](#low-ram-server-optimization)
@@ -338,6 +339,47 @@ if (ctx) {
 
 > **Security note**: `PortableUserContext` contains live authentication tokens and `HttpOnly` cookies. Always encrypt serialized contexts at rest (e.g. AES-256-GCM) and scope access strictly per authenticated user.
 
+## New Tabs, Popups & Login Redirects
+
+Many enterprise portals, ERPs, and SSO logins force a new tab or popup window (`target="_blank"`, `<form method="POST" target="_blank">`, `window.open(...)`, or delayed `about:blank` redirects) right after sign-in.
+
+By default (`popupPolicy: 'same-page'`), `bib` captures every new tab inside the same viewport using a real Chromium page stack rather than closing the popup and re-navigating:
+
+- **`<a target="_blank">` and `window.open()`** open cleanly inside the same viewport; calling `back()` closes the adopted tab and returns to the opener page.
+- **`<form method="POST" target="_blank">`** keeps its `POST` payload intact (common in SAML/SSO handoffs).
+- **Delayed `window.open('about:blank')` redirects** wait until the destination renders instead of flashing a blank page.
+- **Self-closing OAuth popups** keep `window.opener` alive so `window.opener.postMessage(...)` succeeds; when the popup calls `window.close()`, `bib` automatically restores the opener page.
+
+You can configure the policy globally on the server, override it per URL with `onPopup`, or change it per viewport on the client:
+
+| Policy | Behavior |
+|---|---|
+| `'same-page'` *(default)* | Adopts the new tab into the active viewport while keeping the opener page alive on the session stack |
+| `'notify-only'` | Closes the server popup, keeps the current page active, and emits a `popup` event with the target URL (useful if your UI opens a new custom tab) |
+| `'block'` | Closes the server popup, keeps the current page active, and reports the blocked popup |
+
+```ts
+// Server: default policy + optional per-URL override
+const bib = createBibServer({
+  popupPolicy: 'same-page',
+  onPopup({ url }) {
+    if (url.includes('ads.example')) return 'block';
+    return 'same-page';
+  },
+});
+```
+
+```tsx
+// React: observe or switch popup policy per viewport
+<BibViewport
+  url="https://portal.company.internal/"
+  popupPolicy="same-page"
+  onPopup={({ url, policy, adopted }) => {
+    console.log('Popup captured:', { url, policy, adopted });
+  }}
+/>
+```
+
 ## Reconnection and Fault Tolerance
 
 WebSocket drops (Wi-Fi switches, laptop sleep, proxy timeouts) are handled on both sides without losing the user's open page or in-memory JavaScript state:
@@ -413,6 +455,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `locale` | `string` | `'en-US'` | Browser locale |
 | `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
 | `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for images on server Chromium |
+| `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | `'same-page'` | How new-tab redirects (`target="_blank"`, `window.open`) are handled |
 | `disconnectGraceMs` | `number` | `120_000` | Grace window (ms) before destroying a disconnected session |
 | `idleTimeoutMs` | `number` | `1_800_000` | Inactivity timeout (ms) before reaping a session (`0` disables) |
 | `maxSessions` | `number` | `50` | Maximum concurrent live `BrowserContext` sessions |
@@ -421,7 +464,8 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `authorizeUpgrade` | `(req) => UpgradeAuthResult \| Promise<...>` | `undefined` | Optional auth gate executed before accepting WS upgrades |
 | `validateUrl` | `(url, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional URL allow/deny policy (SSRF protection) |
 | `resolveInitialContext` | `(req, sessionId) => PortableUserContext \| null \| Promise<...>` | `undefined` | Pre-hydrates new sessions with a stored `PortableUserContext` |
-| `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `context_exported`, `context_imported`, `destroyed` |
+| `onPopup` | `(info: { sessionId, url, policy }) => BibPopupPolicy \| void \| Promise<...>` | `undefined` | Optional hook to inspect or override `popupPolicy` per new-tab URL |
+| `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `popup`, `context_exported`, `context_imported`, `destroyed` |
 
 #### `BibServer` methods
 
@@ -444,6 +488,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `initialContext` | `PortableUserContext` | `undefined` | Context imported immediately on first fresh connect |
 | `sessionId` | `string` | `''` | Optional session ID to attach or resume |
 | `blockServerMedia` | `boolean` | server default | Override server media blocking on connect |
+| `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | server default | Override server new-tab / popup handling policy on connect |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
 | `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
 | `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |
@@ -454,14 +499,14 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 #### `BibClient` methods & properties
 
 - **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
-- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia })`
+- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy? })`
 - **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
-- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
+- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
 - **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `resumedCount`, `stats`.
 
 ### `bib/react`
 
-- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
+- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onPopup`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
 - **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, resumedCount, stats, error, navigate, back, forward, reload, resize, setOptions, exportContext, importContext, connect, disconnect, destroy, getClient }`.
 
 ### `bib/protocol`
@@ -483,7 +528,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 - Open Shadow DOM (`mode: 'open'`) including `adoptedStyleSheets` and shadow DOM interactions
 - Live `<canvas>` snapshots, `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`
 - Click, double-click, hover menus, keyboard navigation (`Enter`, `Escape`, `Tab`, `ArrowUp`, `ArrowDown`), window and inner container scrolling
-- `window.open` / `target="_blank"` popup capture, download notifications, native `back()`/`forward()`/`reload()`
+- `window.open` / `target="_blank"` / `<form method="POST" target="_blank">` same-page popup adoption (configurable via `popupPolicy` and `onPopup`), self-closing OAuth popup return, download notifications, and native `back()`/`forward()`/`reload()`
 - Full session persistence (`HttpOnly` cookies + `localStorage` + `sessionStorage`)
 
 ### Known Limitations
@@ -508,7 +553,7 @@ npm install
 npm run typecheck   # Strict TypeScript check
 npm test            # Vitest unit tests (protocol, server, client, react)
 npm run build       # Dual ESM + CJS + .d.ts build via tsup
-npm run test:e2e    # Self-contained 8-scenario Playwright E2E suite
+npm run test:e2e    # Self-contained 9-scenario Playwright E2E suite
 ```
 
 ## Contributing

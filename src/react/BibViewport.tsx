@@ -4,6 +4,8 @@ import type {
   BibConnectionStatus,
   BibDownloadEvent,
   BibLogLevel,
+  BibPopupEvent,
+  BibPopupPolicy,
   BibStreamStats,
   PortableUserContext,
 } from '../protocol/index.js';
@@ -15,7 +17,7 @@ export interface BibViewportHandle {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
-  setOptions: (options: { blockServerMedia?: boolean }) => void;
+  setOptions: (options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -40,6 +42,7 @@ export interface BibViewportProps extends Omit<BibClientOptions, 'initialUrl'> {
   onLoad?: (payload: BibClientEventMap['load']) => void;
   onHistoryChange?: (canGoBack: boolean, canGoForward: boolean) => void;
   onStats?: (stats: BibStreamStats) => void;
+  onPopup?: (popup: BibPopupEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
@@ -64,6 +67,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     initialContext,
     sessionId,
     blockServerMedia,
+    popupPolicy,
     autoReconnect,
     reconnectBaseDelayMs,
     reconnectMaxDelayMs,
@@ -77,6 +81,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     onLoad,
     onHistoryChange,
     onStats,
+    onPopup,
     onDownload,
     onContext,
     onLog,
@@ -94,6 +99,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     initialContext,
     sessionId,
     blockServerMedia,
+    popupPolicy,
     autoReconnect,
     reconnectBaseDelayMs,
     reconnectMaxDelayMs,
@@ -121,6 +127,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     },
     onHistoryChange,
     onStats,
+    onPopup,
     onDownload,
     onContext,
     onLog,
@@ -135,14 +142,23 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     }
   }, [url, bib.navigate]);
 
-  // Sync dynamic `blockServerMedia` prop changes without recreating the session
+  // Sync dynamic `blockServerMedia` or `popupPolicy` prop changes without recreating the session
   const lastMediaOptRef = useRef<boolean | undefined>(blockServerMedia);
+  const lastPopupPolicyRef = useRef<BibPopupPolicy | undefined>(popupPolicy);
   useEffect(() => {
+    const patch: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy } = {};
     if (typeof blockServerMedia === 'boolean' && blockServerMedia !== lastMediaOptRef.current) {
       lastMediaOptRef.current = blockServerMedia;
-      bib.setOptions({ blockServerMedia });
+      patch.blockServerMedia = blockServerMedia;
     }
-  }, [blockServerMedia, bib.setOptions]);
+    if (popupPolicy && popupPolicy !== lastPopupPolicyRef.current) {
+      lastPopupPolicyRef.current = popupPolicy;
+      patch.popupPolicy = popupPolicy;
+    }
+    if (patch.blockServerMedia !== undefined || patch.popupPolicy !== undefined) {
+      bib.setOptions(patch);
+    }
+  }, [blockServerMedia, popupPolicy, bib.setOptions]);
 
   useImperativeHandle(
     ref,

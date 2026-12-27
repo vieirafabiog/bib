@@ -9,6 +9,8 @@ import type {
   BibConnectionStatus,
   BibDownloadEvent,
   BibLogLevel,
+  BibPopupEvent,
+  BibPopupPolicy,
   BibStreamStats,
   PortableUserContext,
 } from '../protocol/index.js';
@@ -20,6 +22,7 @@ export interface UseBibOptions extends BibClientOptions {
   onLoad?: (payload: BibClientEventMap['load']) => void;
   onHistoryChange?: (canGoBack: boolean, canGoForward: boolean) => void;
   onStats?: (stats: BibStreamStats) => void;
+  onPopup?: (popup: BibPopupEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
@@ -43,7 +46,7 @@ export interface UseBibResult {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
-  setOptions: (options: { blockServerMedia?: boolean }) => void;
+  setOptions: (options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -91,6 +94,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     initialContext: options.initialContext,
     sessionId: options.sessionId,
     blockServerMedia: options.blockServerMedia,
+    popupPolicy: options.popupPolicy,
     autoReconnect: options.autoReconnect,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs,
     reconnectMaxDelayMs: options.reconnectMaxDelayMs,
@@ -139,6 +143,10 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
       callbacksRef.current.onStats?.(nextStats);
     });
 
+    client.on('popup', (ev) => {
+      callbacksRef.current.onPopup?.(ev);
+    });
+
     client.on('download', (dl) => {
       callbacksRef.current.onDownload?.(dl);
     });
@@ -185,7 +193,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
   const reload = useCallback(() => clientRef.current?.reload(), []);
   const resize = useCallback((w: number, h: number) => clientRef.current?.resize(w, h), []);
   const setOptions = useCallback(
-    (opts: { blockServerMedia?: boolean }) => clientRef.current?.setOptions(opts),
+    (opts: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => clientRef.current?.setOptions(opts),
     []
   );
   const exportContext = useCallback(

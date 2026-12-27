@@ -56,6 +56,7 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
     const ref = createRef<BibViewportHandle>();
     const urlEvents: string[] = [];
     const titleEvents: string[] = [];
+    const popupEvents: Array<{ url: string; policy: string; adopted: boolean }> = [];
 
     const root = createRoot(host);
     await act(async () => {
@@ -64,10 +65,12 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
           ref={ref}
           endpoint="ws://localhost:3000/__bib_ws__"
           url="https://first.example.com/"
+          popupPolicy="same-page"
           heartbeatIntervalMs={0}
           WebSocket={MockWs as unknown as typeof WebSocket}
           onUrlChange={(u) => urlEvents.push(u)}
           onTitleChange={(t) => titleEvents.push(t)}
+          onPopup={(ev) => popupEvents.push(ev)}
         />
       );
     });
@@ -89,27 +92,43 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
         canGoBack: false,
         canGoForward: false,
         blockServerMedia: true,
+        popupPolicy: 'same-page',
       });
     });
 
     expect(ws.sent).toContainEqual({ type: 'navigate', url: 'https://first.example.com/' });
 
-    // Declarative URL prop update triggers navigation
+    // Declarative URL and popupPolicy prop updates sync cleanly
     await act(async () => {
       root.render(
         <BibViewport
           ref={ref}
           endpoint="ws://localhost:3000/__bib_ws__"
           url="https://second.example.com/"
+          popupPolicy="notify-only"
           heartbeatIntervalMs={0}
           WebSocket={MockWs as unknown as typeof WebSocket}
           onUrlChange={(u) => urlEvents.push(u)}
           onTitleChange={(t) => titleEvents.push(t)}
+          onPopup={(ev) => popupEvents.push(ev)}
         />
       );
     });
 
     expect(ws.sent).toContainEqual({ type: 'navigate', url: 'https://second.example.com/' });
+    expect(ws.sent).toContainEqual({ type: 'set_options', popupPolicy: 'notify-only' });
+
+    await act(async () => {
+      ws.receive({
+        type: 'popup',
+        url: 'https://portal.example.com/sso',
+        policy: 'notify-only',
+        adopted: false,
+      });
+    });
+    expect(popupEvents).toEqual([
+      { url: 'https://portal.example.com/sso', policy: 'notify-only', adopted: false },
+    ]);
 
     // Imperative ref controls
     await act(async () => {
@@ -192,6 +211,7 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
         canGoBack: false,
         canGoForward: false,
         blockServerMedia: true,
+        popupPolicy: 'same-page',
       });
       ws.receive({
         type: 'snapshot',

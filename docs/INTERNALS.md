@@ -107,9 +107,10 @@ single monolithic HTML string:
      so the server's `assetProxy.ts` fetches and rewrites nested CSS URLs.
 4. **Sanitized cloning**: Walks `document.body`, preserving HTML vs. SVG/MathML
    namespaces (`createElement` vs. `createElementNS`), stripping `<script>`,
-   `<noscript>`, CSP `<meta>`, `on*` attributes, `integrity`, `nonce`, and
-   top-level `<style>`/`<link rel="stylesheet">` inside `<body>` (already
-   extracted into `styles[]`).
+   `<noscript>`, CSP `<meta>`, `on*` attributes, `integrity`, `nonce`, `target`
+   on `<a>`/`<form>` (moved to `data-bib-target` so mirrored clicks never escape
+   into host browser tabs), and top-level `<style>`/`<link rel="stylesheet">`
+   inside `<body>` (already extracted into `styles[]`).
 5. **Live browser state**: Copies live `.value` / `.checked` / selected
    `<option>` values into attributes (since DOM attributes do not reflect user
    edits), serializes open Shadow DOM trees into `<template data-bib-shadow="open">`,
@@ -126,24 +127,39 @@ Each `LiveSession` coordinates four mechanisms:
    are debounced (`65ms`) and deduplicated by an MD5 hash of URL + root classes +
    styles + `bodyHtml`.
 2. **Mid-navigation blank-flash guard**: If a snapshot runs while
-   `document.readyState === 'loading'` and `bodyHtml` is empty (`< 20` chars),
-   `pushSnapshot()` skips sending it so the client keeps rendering the previous
-   page cleanly until `domcontentloaded` / `load` produces real markup.
-3. **Strict FIFO `actionQueue`**: Interactive and storage messages (`navigate`,
+   `document.readyState === 'loading'` or `url === 'about:blank'` and `bodyHtml`
+   is empty (`< 20` chars), `pushSnapshot()` skips sending it so the client
+   keeps rendering the previous page cleanly until `domcontentloaded` / `load`
+   produces real markup.
+3. **Page stack & same-page popup adoption (`session.pages`)**: Instead of
+   closing popups and re-navigating with `goto()` (which breaks `<form
+   method="POST" target="_blank">`, delayed `about:blank` redirects, and
+   `window.opener` OAuth popups), `attachPopupHandler()` evaluates `popupPolicy`
+   (and optional `onPopup` override). Under `'same-page'`, the new Playwright
+   `Page` is pushed onto `session.pages` (bounded to 3 pages), promoted to
+   `session.page`, sized to `session.viewport`, wired via `attachPageHooks()` +
+   `installObserverNow()`, and guarded by `session.page === page` so background
+   opener pages never overwrite the active popup. If the popup calls
+   `window.close()`, its `close` listener automatically restores the opener page;
+   if the user clicks `back()` at the start of an adopted popup's history,
+   `session.pages` pops back to the opener cleanly (and `forward()` can reopen
+   the popup URL if still in `historyUrls`).
+4. **Strict FIFO `actionQueue`**: Interactive and storage messages (`navigate`,
    `click`, `input`, `change`, `keydown`, `back`, `forward`, `reload`,
    `export_context`, `import_context`) chain onto `session.actionQueue`. This
    guarantees that rapid `input` followed by `click` or `Enter` always executes
    in exact arrival order without race conditions. Fast control messages (`ping`,
    `resize`, `set_options`, `destroy`) bypass the queue.
-4. **Network interception (`context.route`)**:
+5. **Network interception (`context.route`)**:
    - Enforces `validateUrl` on document navigations.
    - Resolves `route.request().frame()` inside `try/catch` (Playwright throws if
      a popup/SW navigation fires before its frame attaches).
-   - Strips `x-frame-options` and `frame-ancestors` on subframe documents so
+   - Strips `x-frame-options` and `frame-ancestors` on subframe documents
+     (`reqFrame.parentFrame() !== null` across all pages in the context) so
      nested XFO/CSP-blocked iframes load inside Chromium.
    - When `blockServerMedia` is `true`, aborts `font`/`media` requests and
      fulfills `image` requests with a 68-byte 1x1 transparent PNG (`TINY_PNG`).
-5. **Grace window & idle reaper**: Closing a WebSocket detaches `session.socket`
+6. **Grace window & idle reaper**: Closing a WebSocket detaches `session.socket`
    and starts a `disconnectGraceMs` timer (default 120s). If the client
    reconnects with `?sid=<id>` before expiry, the timer cancels, `resumed: true`
    is sent, and an immediate snapshot resyncs the client. A background unref'd
@@ -188,7 +204,10 @@ paint frame, causing visible CSS flickering. Instead, `reconcileHeadStyles()`:
 
 `morphChildren()` reconciles `doc.body` (and any hydrated `shadowRoot`) against
 the parsed incoming `<template>`:
-- Indexes existing element children by their persistent `data-bib-id`.
+- Indexes existing element children by their persistent `data-bib-id`, only
+  reusing a matched element when both `tagName` and `namespaceURI` match (so a
+  cross-page navigation that resets `__bibNextId` cleanly replaces mismatched
+  tags instead of dropping newly inserted nodes).
 - Deletes obsolete keyed nodes ahead of the cursor *before* matching the next
   surviving sibling — this ensures that deleting a banner above a focused input
   or `<iframe>` never moves or blurs the surviving element.
@@ -231,5 +250,5 @@ the parsed incoming `<template>`:
 
 `npm run test:e2e` spins up a self-contained local HTTP server serving the real
 compiled `dist/client/index.js` bundle alongside `dist/server/index.js` and
-launches headless Chrome to verify all 8 end-to-end scenarios deterministically
+launches headless Chrome to verify all 9 end-to-end scenarios deterministically
 without relying on external internet availability.

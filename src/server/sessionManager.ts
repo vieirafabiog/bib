@@ -6,6 +6,7 @@ import {
   BIB_PROTOCOL_VERSION,
   isClientMessage,
   isValidPortableContext,
+  type BibPopupPolicy,
   type ClientToServerMessage,
   type PortableUserContext,
   type ServerToClientMessage,
@@ -30,6 +31,9 @@ interface LiveSession {
   id: string;
   context: BrowserContext;
   page: Page;
+  /** Stack of open pages (opener -> adopted popups) so self-closing OAuth popups and Back() work cleanly. */
+  pages: Page[];
+  viewport: { width: number; height: number };
   socket: Duplex | null;
   graceTimer: NodeJS.Timeout | null;
   fallbackTimer: NodeJS.Timeout | null;
@@ -47,6 +51,7 @@ interface LiveSession {
   frameIdMap: Map<string, Frame>;
   sessionStorageByOrigin: Record<string, Record<string, string>>;
   blockServerMedia: boolean;
+  popupPolicy: BibPopupPolicy;
   mediaBlockedCount: number;
   destroyed: boolean;
 }
@@ -58,6 +63,7 @@ export interface ResolvedServerConfig {
   locale: string;
   userAgent: string;
   blockServerMedia: boolean;
+  popupPolicy: BibPopupPolicy;
   disconnectGraceMs: number;
   idleTimeoutMs: number;
   maxSessions: number;
@@ -66,6 +72,7 @@ export interface ResolvedServerConfig {
   authorizeUpgrade?: BibServerOptions['authorizeUpgrade'];
   validateUrl?: BibServerOptions['validateUrl'];
   resolveInitialContext?: BibServerOptions['resolveInitialContext'];
+  onPopup?: BibServerOptions['onPopup'];
   onSessionEvent?: BibServerOptions['onSessionEvent'];
 }
 
@@ -342,9 +349,10 @@ export class BibSessionManager {
           sessionId: existing.id,
           resumed: true,
           url: existing.lastUrl || undefined,
-          canGoBack: existing.historyIndex > 0,
+          canGoBack: existing.historyIndex > 0 || existing.pages.length > 1,
           canGoForward: existing.historyIndex < existing.historyUrls.length - 1,
           blockServerMedia: existing.blockServerMedia,
+          popupPolicy: existing.popupPolicy,
         });
         await this.pushSnapshot(existing, true);
         return;
@@ -375,6 +383,8 @@ export class BibSessionManager {
         id: newId,
         context,
         page,
+        pages: [page],
+        viewport: { ...this.config.defaultViewport },
         socket,
         graceTimer: null,
         fallbackTimer: null,
@@ -392,6 +402,7 @@ export class BibSessionManager {
         frameIdMap: new Map(),
         sessionStorageByOrigin: initialContext ? { ...initialContext.sessionStorageByOrigin } : {},
         blockServerMedia: this.config.blockServerMedia,
+        popupPolicy: this.config.popupPolicy,
         mediaBlockedCount: mediaBlockedCounter.count,
         destroyed: false,
       };
@@ -420,6 +431,7 @@ export class BibSessionManager {
         canGoBack: false,
         canGoForward: false,
         blockServerMedia: live.blockServerMedia,
+        popupPolicy: live.popupPolicy,
       });
     } catch (err) {
       send({
@@ -488,8 +500,8 @@ export class BibSessionManager {
           reqFrame = null;
         }
 
-        // Strip framing blockers on nested subframe documents so embedded iframes render cleanly
-        if (rType === 'document' && reqFrame && reqFrame !== page.mainFrame()) {
+        // Strip framing blockers on nested subframe documents across ALL pages in this context
+        if (rType === 'document' && reqFrame && reqFrame.parentFrame() !== null) {
           try {
             const resp = await route.fetch();
             const headers: Record<string, string> = { ...resp.headers() };
@@ -537,20 +549,137 @@ export class BibSessionManager {
 
   private attachPopupHandler(session: LiveSession, context: BrowserContext): void {
     context.on('page', async (popup) => {
-      try {
-        await popup.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
-        const popupUrl = popup.url();
+      if (session.destroyed) {
         await popup.close().catch(() => {});
-        if (!session.destroyed && popupUrl && popupUrl.startsWith('http')) {
-          if (!(await this.isUrlAllowed(popupUrl, session.id))) {
-            sendWsJson(session.socket, {
-              type: 'error',
-              code: 'URL_BLOCKED',
-              message: `Popup URL blocked by server policy: ${popupUrl}`,
-            });
-            return;
+        return;
+      }
+
+      try {
+        // Wait briefly if the popup starts at about:blank (common for window.open + JS/POST redirect)
+        let popupUrl = popup.url();
+        if (!popupUrl || popupUrl === 'about:blank') {
+          await popup
+            .waitForURL((u) => u.href !== 'about:blank', { timeout: 350 })
+            .catch(() => {});
+          popupUrl = popup.isClosed() ? popupUrl : popup.url();
+        }
+
+        // If an ultra-fast OAuth popup already messaged window.opener and closed itself, refresh opener
+        if (session.destroyed) return;
+        if (popup.isClosed()) {
+          this.scheduleSnapshotPush(session, true, 80);
+          return;
+        }
+
+        let effectivePolicy: BibPopupPolicy = session.popupPolicy;
+        if (this.config.onPopup) {
+          const override = await Promise.resolve(
+            this.config.onPopup({ sessionId: session.id, url: popupUrl, policy: effectivePolicy })
+          ).catch(() => undefined);
+          if (override === 'same-page' || override === 'notify-only' || override === 'block') {
+            effectivePolicy = override;
           }
-          await session.page.goto(popupUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {});
+        }
+
+        if (session.destroyed || popup.isClosed()) {
+          if (!session.destroyed) this.scheduleSnapshotPush(session, true, 80);
+          return;
+        }
+
+        if (effectivePolicy === 'block' || effectivePolicy === 'notify-only') {
+          await popup.close().catch(() => {});
+          this.emitLifecycle({
+            type: 'popup',
+            sessionId: session.id,
+            url: popupUrl,
+            policy: effectivePolicy,
+            adopted: false,
+          });
+          sendWsJson(session.socket, {
+            type: 'popup',
+            url: popupUrl,
+            policy: effectivePolicy,
+            adopted: false,
+          });
+          return;
+        }
+
+        // Policy: 'same-page' — adopt the new tab directly as the active page so POST
+        // payloads, delayed about:blank redirects, and window.opener handshakes all survive!
+        if (popupUrl && popupUrl.startsWith('http') && !(await this.isUrlAllowed(popupUrl, session.id))) {
+          await popup.close().catch(() => {});
+          sendWsJson(session.socket, {
+            type: 'error',
+            code: 'URL_BLOCKED',
+            message: `Popup URL blocked by server policy: ${popupUrl}`,
+          });
+          return;
+        }
+
+        session.pages.push(popup);
+        // Keep the page stack bounded (max 3 pages) so memory never grows unbounded
+        while (session.pages.length > 3) {
+          const oldest = session.pages.shift();
+          if (oldest && oldest !== popup && !oldest.isClosed()) {
+            void oldest.close().catch(() => {});
+          }
+        }
+
+        session.page = popup;
+        session.lastSnapshotHash = '';
+
+        await popup.setViewportSize(session.viewport).catch(() => {});
+        await this.attachPageHooks(session, popup);
+
+        // If a self-closing OAuth popup calls window.close(), automatically restore its opener page!
+        popup.on('close', () => {
+          const idx = session.pages.indexOf(popup);
+          if (idx !== -1) session.pages.splice(idx, 1);
+          if (!session.destroyed && session.page === popup) {
+            const fallback = session.pages[session.pages.length - 1];
+            if (fallback && !fallback.isClosed()) {
+              session.page = fallback;
+              const fallbackUrl = fallback.url();
+              if (session.historyIndex > 0 && session.historyUrls[session.historyIndex - 1] === fallbackUrl) {
+                session.historyIndex--;
+              }
+              session.lastUrl = fallbackUrl;
+              session.lastSentUrl = '';
+              session.lastSnapshotHash = '';
+              void fallback.setViewportSize(session.viewport).catch(() => {});
+              void this.pushSnapshot(session, true);
+            }
+          }
+        });
+
+        if (popupUrl && popupUrl !== 'about:blank') {
+          if (session.historyUrls[session.historyIndex] !== popupUrl) {
+            session.historyUrls = session.historyUrls.slice(0, session.historyIndex + 1);
+            session.historyUrls.push(popupUrl);
+            session.historyIndex = session.historyUrls.length - 1;
+          }
+          session.lastUrl = popupUrl;
+          sendWsJson(session.socket, { type: 'navigating', url: popupUrl });
+        }
+
+        this.emitLifecycle({
+          type: 'popup',
+          sessionId: session.id,
+          url: popupUrl,
+          policy: 'same-page',
+          adopted: true,
+        });
+        sendWsJson(session.socket, {
+          type: 'popup',
+          url: popupUrl,
+          policy: 'same-page',
+          adopted: true,
+        });
+
+        await popup.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
+        if (!session.destroyed && session.page === popup && !popup.isClosed()) {
+          // Ensure MutationObserver is also running if the popup already finished loading before hooks attached
+          await this.installObserverNow(popup);
           await this.pushSnapshot(session, true);
         }
       } catch {
@@ -559,9 +688,50 @@ export class BibSessionManager {
     });
   }
 
+  private async installObserverNow(page: Page): Promise<void> {
+    await page
+      .evaluate(() => {
+        const winAny = window as unknown as {
+          __bibObserverInstalled?: boolean;
+          __bibMutationPing?: () => void;
+        };
+        if (winAny.__bibObserverInstalled) return;
+        winAny.__bibObserverInstalled = true;
+
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const notify = () => {
+          if (timer) return;
+          timer = setTimeout(() => {
+            timer = null;
+            if (typeof winAny.__bibMutationPing === 'function') {
+              try {
+                winAny.__bibMutationPing();
+              } catch {}
+            }
+          }, 65);
+        };
+
+        const target = document.documentElement || document;
+        if (!target) return;
+        const obs = new MutationObserver((mutations) => {
+          for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i]!;
+            if (m.type === 'attributes' && m.attributeName && m.attributeName.startsWith('data-bib-')) {
+              continue;
+            }
+            notify();
+            break;
+          }
+        });
+        obs.observe(target, { subtree: true, childList: true, attributes: true, characterData: true });
+      })
+      .catch(() => {});
+  }
+
   private async attachPageHooks(session: LiveSession, page: Page): Promise<void> {
     try {
       await page.exposeFunction('__bibMutationPing', () => {
+        if (session.destroyed || session.page !== page) return;
         this.scheduleSnapshotPush(session, false, 65);
       });
     } catch {
@@ -621,17 +791,20 @@ export class BibSessionManager {
     });
 
     page.on('domcontentloaded', () => {
+      if (session.destroyed || session.page !== page) return;
       void this.captureSessionStorage(session);
       this.scheduleSnapshotPush(session, false, 80);
     });
 
     page.on('load', () => {
+      if (session.destroyed || session.page !== page) return;
       void this.captureSessionStorage(session);
       void this.pushSnapshot(session, false);
     });
 
     page.on('framenavigated', (fr) => {
-      if (fr === session.page.mainFrame()) {
+      if (session.destroyed || session.page !== page) return;
+      if (fr === page.mainFrame()) {
         const newUrl = fr.url();
         if (newUrl && newUrl !== 'about:blank') {
           if (session.pendingHistoryMove === 'back' || session.pendingHistoryMove === 'forward') {
@@ -656,6 +829,7 @@ export class BibSessionManager {
     });
 
     page.on('download', (download) => {
+      if (session.destroyed || session.page !== page) return;
       sendWsJson(session.socket, {
         type: 'download',
         filename: download.suggestedFilename(),
@@ -744,8 +918,8 @@ export class BibSessionManager {
         'f0'
       );
 
-      // Avoid wiping the client viewport with an empty body while a new page is still streaming HTML
-      if (snap.readyState === 'loading' && snap.bodyHtml.trim().length < 20) {
+      // Avoid wiping the client viewport with an empty body while a new page or about:blank popup is still loading
+      if ((snap.readyState === 'loading' || snap.url === 'about:blank') && snap.bodyHtml.trim().length < 20) {
         return;
       }
 
@@ -768,7 +942,7 @@ export class BibSessionManager {
           isNavigation,
           url: snap.url,
           title: snap.title,
-          canGoBack: session.historyIndex > 0,
+          canGoBack: session.historyIndex > 0 || session.pages.length > 1,
           canGoForward: session.historyIndex < session.historyUrls.length - 1,
           htmlClass: snap.htmlClass,
           htmlStyle: snap.htmlStyle,
@@ -835,14 +1009,18 @@ export class BibSessionManager {
           if (typeof msg.blockServerMedia === 'boolean') {
             s.blockServerMedia = msg.blockServerMedia;
           }
+          if (msg.popupPolicy === 'same-page' || msg.popupPolicy === 'notify-only' || msg.popupPolicy === 'block') {
+            s.popupPolicy = msg.popupPolicy;
+          }
           return;
         }
         case 'resize': {
           if (msg.width && msg.height) {
-            await s.page.setViewportSize({
+            s.viewport = {
               width: Math.max(320, Math.min(1920, Math.round(msg.width))),
               height: Math.max(240, Math.min(1200, Math.round(msg.height))),
-            });
+            };
+            await s.page.setViewportSize(s.viewport);
           }
           return;
         }
@@ -885,6 +1063,7 @@ export class BibSessionManager {
           );
           s.context = newCtx;
           s.page = newPage;
+          s.pages = [newPage];
           s.sessionStorageByOrigin = { ...msg.context.sessionStorageByOrigin };
           s.lastSnapshotHash = '';
           s.lastUrl = '';
@@ -951,18 +1130,46 @@ export class BibSessionManager {
             s.historyIndex--;
             s.pendingHistoryMove = 'back';
           }
-          await s.page.goBack({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => {});
+          const wentBack = await s.page.goBack({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => null);
           s.pendingHistoryMove = null;
+          // If the active page was an adopted popup with no earlier tab history, return to its opener page!
+          if (!wentBack && s.pages.length > 1) {
+            const popped = s.pages.pop();
+            const opener = s.pages[s.pages.length - 1];
+            if (opener && !opener.isClosed()) {
+              s.page = opener;
+              s.lastUrl = opener.url();
+              s.lastSentUrl = '';
+              s.lastSnapshotHash = '';
+              await opener.setViewportSize(s.viewport).catch(() => {});
+              if (popped && !popped.isClosed()) {
+                void popped.close().catch(() => {});
+              }
+            }
+          }
           await s.page.waitForTimeout(200);
           await this.pushSnapshot(s, true);
           return;
         }
         case 'forward': {
+          const targetUrl = s.historyIndex < s.historyUrls.length - 1 ? s.historyUrls[s.historyIndex + 1] : undefined;
           if (s.historyIndex < s.historyUrls.length - 1) {
             s.historyIndex++;
             s.pendingHistoryMove = 'forward';
           }
-          await s.page.goForward({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => {});
+          const wentForward = await s.page
+            .goForward({ waitUntil: 'domcontentloaded', timeout: 10_000 })
+            .catch(() => null);
+          // If the forward entry came from an adopted popup that was closed on Back, re-open its URL cleanly
+          if (
+            !wentForward &&
+            targetUrl &&
+            targetUrl !== s.page.url() &&
+            (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) &&
+            (await this.isUrlAllowed(targetUrl, s.id))
+          ) {
+            await s.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+          }
           s.pendingHistoryMove = null;
           await s.page.waitForTimeout(200);
           await this.pushSnapshot(s, true);
@@ -1105,6 +1312,7 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     locale: options.locale ?? 'en-US',
     userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
     blockServerMedia: options.blockServerMedia ?? true,
+    popupPolicy: options.popupPolicy ?? 'same-page',
     disconnectGraceMs: options.disconnectGraceMs ?? 120_000,
     idleTimeoutMs: options.idleTimeoutMs ?? 1_800_000,
     maxSessions: options.maxSessions ?? 50,
@@ -1113,6 +1321,7 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     authorizeUpgrade: options.authorizeUpgrade,
     validateUrl: options.validateUrl,
     resolveInitialContext: options.resolveInitialContext,
+    onPopup: options.onPopup,
     onSessionEvent: options.onSessionEvent,
   };
 }
