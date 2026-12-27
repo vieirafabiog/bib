@@ -104,11 +104,24 @@ describe('bib/protocol — Wire message guards', () => {
     expect(isServerMessage({ type: 'popup', url: 'https://example.com', policy: 'same-page', adopted: true })).toBe(
       true
     );
+    expect(
+      isServerMessage({
+        type: 'canvas_frame',
+        frameKey: 'f0',
+        bibId: 'f0_4',
+        dataUrl: 'data:image/webp;base64,AAA',
+        width: 800,
+        height: 600,
+      })
+    ).toBe(true);
     expect(isServerMessage({ type: 'unknown_event' })).toBe(false);
     expect(isServerMessage(null)).toBe(false);
 
     expect(isClientMessage({ type: 'navigate', url: 'https://example.com' })).toBe(true);
-    expect(isClientMessage({ type: 'set_options', popupPolicy: 'notify-only' })).toBe(true);
+    expect(isClientMessage({ type: 'set_options', popupPolicy: 'notify-only', canvasStreamFps: 15 })).toBe(true);
+    expect(isClientMessage({ type: 'pointer', action: 'down', bibId: 'f0_4', relX: 0.5, relY: 0.5 })).toBe(true);
+    expect(isClientMessage({ type: 'wheel', bibId: 'f0_4', deltaX: 0, deltaY: 120 })).toBe(true);
+    expect(isClientMessage({ type: 'keyup', bibId: 'f0_4', key: 'a' })).toBe(true);
     expect(isClientMessage({ type: 'export_context' })).toBe(true);
     expect(isClientMessage({ type: 'pong' })).toBe(false);
     expect(isClientMessage('navigate')).toBe(false);

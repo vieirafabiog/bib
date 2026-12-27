@@ -38,6 +38,7 @@ Headless browser-in-browser library for Node.js and the web — focused on **low
   - [3. Vanilla JavaScript (`bib/client`)](#3-vanilla-javascript-bibclient)
 - [User Context Persistence](#user-context-persistence)
 - [New Tabs, Popups & Login Redirects](#new-tabs-popups--login-redirects)
+- [Adaptive Live `<canvas>` Streaming (RDP / VDI / Remote Desktops)](#adaptive-live-canvas-streaming-rdp--vdi--remote-desktops)
 - [Reconnection and Fault Tolerance](#reconnection-and-fault-tolerance)
 - [Security and Access Control](#security-and-access-control)
 - [Low-RAM Server Optimization](#low-ram-server-optimization)
@@ -380,6 +381,25 @@ const bib = createBibServer({
 />
 ```
 
+## Adaptive Live `<canvas>` Streaming (RDP / VDI / Remote Desktops)
+
+For ordinary web pages (search engines, ERPs, dashboards, portals), `bib` streams **zero video** — only event-driven HTML and CSS patches (`0 B/s` when idle).
+
+When a target site legitimately renders a live video or remote desktop inside a `<canvas>` (such as HTML5 Windows RDP clients, Apache Guacamole, noVNC, TSplus, or WebGL viewers), `bib` automatically engages a lightweight hybrid channel strictly for that `<canvas>`:
+
+- **Zero overhead on normal pages:** The canvas loop stays completely off until a page (or nested `<iframe>`) actually renders an active large `<canvas>`, and turns right back off when navigating away.
+- **Compact WebP frames & `0 B/s` idle dedup:** Encodes updated `<canvas>` frames as WebP (`canvasQuality`, default `0.75`) at up to `canvasStreamFps` (default `12` FPS), with automatic GPU screenshot fallback for `OffscreenCanvas` Web Workers or cross-origin tainted canvases, and skips sending anything when pixels are unchanged.
+- **`blob:` & WebGL compatible:** Never intercepts in-memory `blob:` URLs (used by HTML5 RDP/VNC clients to decode image tiles), preserves WebGL drawing buffers automatically, and pauses server-side image blocking while an active streaming `<canvas>` is on screen.
+- **Full remote-desktop input on `<canvas>`:** Clicking a `<canvas>` focuses it and forwards `mousedown`, `mouseup`, `mousemove`, right-click, `wheel`, and full keyboard input with modifier keys (`Ctrl`, `Shift`, `Alt`, `Meta`) using normalized coordinates so scaled desktop and mobile screens click the exact target pixel.
+
+```ts
+// Tune or disable live `<canvas>` streaming globally on the server
+const bib = createBibServer({
+  canvasStreamFps: 12, // 0 disables live canvas streaming (DOM snapshots only)
+  canvasQuality: 0.75, // WebP/JPEG quality (0.1 - 1.0)
+});
+```
+
 ## Reconnection and Fault Tolerance
 
 WebSocket drops (Wi-Fi switches, laptop sleep, proxy timeouts) are handled on both sides without losing the user's open page or in-memory JavaScript state:
@@ -454,7 +474,9 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `defaultViewport` | `{ width: number; height: number }` | `{ width: 1280, height: 800 }` | Initial viewport assigned to new sessions |
 | `locale` | `string` | `'en-US'` | Browser locale |
 | `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
-| `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for images on server Chromium |
+| `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for HTTP images on server Chromium (`blob:`/`data:` always allowed; auto-paused during active `<canvas>` streaming) |
+| `canvasStreamFps` | `number` | `12` | Adaptive target FPS for live `<canvas>` streaming (`0` disables; active only when a large `<canvas>` is on screen) |
+| `canvasQuality` | `number` | `0.75` | WebP/JPEG encoding quality (`0.1`–`1.0`) for streamed `<canvas>` frames |
 | `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | `'same-page'` | How new-tab redirects (`target="_blank"`, `window.open`) are handled |
 | `disconnectGraceMs` | `number` | `120_000` | Grace window (ms) before destroying a disconnected session |
 | `idleTimeoutMs` | `number` | `1_800_000` | Inactivity timeout (ms) before reaping a session (`0` disables) |
@@ -489,6 +511,8 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `sessionId` | `string` | `''` | Optional session ID to attach or resume |
 | `blockServerMedia` | `boolean` | server default | Override server media blocking on connect |
 | `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | server default | Override server new-tab / popup handling policy on connect |
+| `canvasStreamFps` | `number` | server default | Override target FPS for adaptive live `<canvas>` streaming (`0` disables) |
+| `canvasQuality` | `number` | server default | Override WebP/JPEG encoding quality (`0.1`–`1.0`) for `<canvas>` frames |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
 | `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
 | `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |
@@ -499,7 +523,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 #### `BibClient` methods & properties
 
 - **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
-- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy? })`
+- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy?, canvasStreamFps?, canvasQuality? })`
 - **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
 - **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
 - **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `resumedCount`, `stats`.
@@ -526,14 +550,14 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 - Bypassing `X-Frame-Options` (`DENY` / `SAMEORIGIN`) and `Content-Security-Policy: frame-ancestors`
 - Nested `<iframe>` documents (up to 3 levels deep), including nested XFO/CSP-blocked iframes with bidirectional interaction
 - Open Shadow DOM (`mode: 'open'`) including `adoptedStyleSheets` and shadow DOM interactions
-- Live `<canvas>` snapshots, `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`
+- Adaptive live `<canvas>` streaming (WebP frames + GPU fallback for `OffscreenCanvas`/WebGL, full pointer/right-click/wheel/keyboard input for HTML5 RDP/VNC/Windows remote desktops), `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`
 - Click, double-click, hover menus, keyboard navigation (`Enter`, `Escape`, `Tab`, `ArrowUp`, `ArrowDown`), window and inner container scrolling
 - `window.open` / `target="_blank"` / `<form method="POST" target="_blank">` same-page popup adoption (configurable via `popupPolicy` and `onPopup`), self-closing OAuth popup return, download notifications, and native `back()`/`forward()`/`reload()`
 - Full session persistence (`HttpOnly` cookies + `localStorage` + `sessionStorage`)
 
 ### Known Limitations
 - **Closed Shadow DOM (`mode: 'closed'`)**: Not inspectable by standard DOM APIs, so closed shadow roots cannot be serialized from inside the page.
-- **High-FPS WebGL / 3D Canvas / DRM Video**: `<canvas>` elements are synced as PNG snapshots rather than 60 FPS video streams, and Widevine/FairPlay DRM media is out of scope.
+- **60 FPS WebGL / DRM Video**: Live `<canvas>` streaming targets responsive desktop/VDI work (~10–15 FPS WebP, `0 B/s` idle) rather than 60 FPS gaming streams, and Widevine/FairPlay DRM media is out of scope.
 - **Server-side Chromium footprint**: Each active session holds a Playwright `BrowserContext` (~50–80 MB RAM). Use `maxSessions`, `idleTimeoutMs`, and `disconnectGraceMs` to size capacity for your deployment.
 - **Same-origin host proxying**: When deploying behind a reverse proxy (Nginx, Caddy, Cloudflare, ALB), make sure WebSocket upgrades are enabled on `wsPath` (`/__bib_ws__`) and HTTP requests to `assetPath` (`/__bib_asset__`) are routed to the same server instance (sticky sessions if scaling horizontally across multiple Node instances).
 
@@ -553,7 +577,7 @@ npm install
 npm run typecheck   # Strict TypeScript check
 npm test            # Vitest unit tests (protocol, server, client, react)
 npm run build       # Dual ESM + CJS + .d.ts build via tsup
-npm run test:e2e    # Self-contained 9-scenario Playwright E2E suite
+npm run test:e2e    # Self-contained 10-scenario Playwright E2E suite
 ```
 
 ## Contributing

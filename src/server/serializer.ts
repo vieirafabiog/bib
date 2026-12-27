@@ -14,12 +14,15 @@ export interface SerializedFrameResult {
   /** Standalone HTML document used as `srcdoc` for nested child `<iframe>` elements. */
   fullDocumentHtml: string;
   nodeCount: number;
+  /** `true` when this frame or any nested child frame contains a large `<canvas>` eligible for live streaming. */
+  hasStreamCanvas: boolean;
 }
 
 export interface SerializeFrameConfig {
   sessionId: string;
   assetPath: string;
   maxIframeDepth?: number;
+  canvasQuality?: number;
 }
 
 /**
@@ -50,7 +53,8 @@ export async function serializeFrameRecursive(
 
   // Serialize nested child iframes first so their `srcdoc` payloads are ready
   // when cloning the parent frame's <iframe> elements.
-  const childSerialized = new Map<string, string>();
+  const childSerialized = new Map<string, { html: string; frameKey: string }>();
+  let childHasStreamCanvas = false;
   if (depth < maxDepth) {
     const children = frame.childFrames();
     for (let idx = 0; idx < children.length; idx++) {
@@ -67,7 +71,8 @@ export async function serializeFrameRecursive(
           marker
         );
         const sub = await serializeFrameRecursive(child, config, frameIdMap, depth + 1, childKey);
-        childSerialized.set(marker, sub.fullDocumentHtml);
+        if (sub.hasStreamCanvas) childHasStreamCanvas = true;
+        childSerialized.set(marker, { html: sub.fullDocumentHtml, frameKey: childKey });
       } catch {
         // Child frame may be detached or mid-navigation; skip safely
       }
@@ -75,9 +80,10 @@ export async function serializeFrameRecursive(
   }
 
   const childObj = Object.fromEntries(childSerialized.entries());
+  const quality = Math.max(0.1, Math.min(1, config.canvasQuality ?? 0.75));
 
-  return frame.evaluate(
-    ({ frameKey: fKey, sid, assetPath, childMap }) => {
+  const res = await frame.evaluate(
+    ({ frameKey: fKey, sid, assetPath, childMap, canvasQuality }) => {
       const baseUrl = window.location.href;
       const sidParam = sid ? `sid=${encodeURIComponent(sid)}&` : '';
 
@@ -150,6 +156,7 @@ export async function serializeFrameRecursive(
       };
 
       const nodeCount = assignIdsInRoot(document);
+      let hasStreamCanvas = false;
 
       // Extract active stylesheets in exact document cascade order
       const styles: Array<{ key: string; kind: 'style' | 'link'; content: string; media?: string }> = [];
@@ -305,19 +312,45 @@ export async function serializeFrameRecursive(
           const marker = clone.getAttribute('data-bib-child-frame');
           clone.removeAttribute('src');
           if (marker && childMap[marker]) {
-            clone.setAttribute('srcdoc', childMap[marker]!);
+            clone.setAttribute('data-bib-frame-key', childMap[marker]!.frameKey);
+            clone.setAttribute('srcdoc', childMap[marker]!.html);
           }
         } else if (tag === 'canvas') {
-          try {
-            const c = srcEl as HTMLCanvasElement;
-            if (c.width > 0 && c.height > 0 && c.width * c.height <= 1280 * 800) {
-              const dataUrl = c.toDataURL('image/png');
-              if (dataUrl && dataUrl.length < 180_000) {
+          if (!clone.hasAttribute('tabindex')) {
+            clone.setAttribute('tabindex', '0');
+          }
+          const c = srcEl as HTMLCanvasElement;
+          const cw = c.width || 0;
+          const ch = c.height || 0;
+          if (cw > 0 && ch > 0) {
+            if ((cw >= 200 && ch >= 150) || cw * ch >= 30_000) {
+              hasStreamCanvas = true;
+            }
+            try {
+              const maxW = 1600;
+              const maxH = 1000;
+              let source: HTMLCanvasElement = c;
+              if (cw > maxW || ch > maxH) {
+                const scale = Math.min(maxW / cw, maxH / ch);
+                const tmp = document.createElement('canvas');
+                tmp.width = Math.max(1, Math.round(cw * scale));
+                tmp.height = Math.max(1, Math.round(ch * scale));
+                const tctx = tmp.getContext('2d');
+                if (tctx) {
+                  tctx.drawImage(c, 0, 0, tmp.width, tmp.height);
+                  source = tmp;
+                }
+              }
+              let dataUrl = source.toDataURL('image/webp', canvasQuality);
+              if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
+                dataUrl = source.toDataURL('image/jpeg', canvasQuality);
+              }
+              if (dataUrl && dataUrl.length < 750_000) {
                 clone.setAttribute('data-bib-canvas-img', dataUrl);
               }
+            } catch {
+              // OffscreenCanvas or cross-origin tainted canvas: live canvas streamer handles fallback via Playwright screenshot
             }
-          } catch {
-            // Tainted cross-origin canvas; skip snapshot
           }
         }
 
@@ -446,13 +479,76 @@ export async function serializeFrameRecursive(
         tpl.remove();
         hydrate(sr);
       } catch(e) {}
+      var canvases = (root || document).querySelectorAll('canvas[data-bib-canvas-img]');
+      for (var cIdx = 0; cIdx < canvases.length; cIdx++) {
+        (function(cv) {
+          var src = cv.getAttribute('data-bib-canvas-img');
+          if (!src || cv.getAttribute('data-bib-canvas-drawn') === src) return;
+          cv.setAttribute('data-bib-canvas-drawn', src);
+          var im = new Image();
+          im.onload = function() {
+            var cx = cv.getContext('2d');
+            if (cx) cx.drawImage(im, 0, 0, cv.width, cv.height);
+          };
+          im.src = src;
+        })(canvases[cIdx]);
+      }
     }
   }
+  function isCanvas(el) { return Boolean(el && el.tagName && el.tagName.toLowerCase() === 'canvas'); }
+  function relCoords(el, cx, cy) {
+    var r = el.getBoundingClientRect();
+    return {
+      relX: r.width > 0 ? Math.max(0, Math.min(1, (cx - r.left) / r.width)) : 0,
+      relY: r.height > 0 ? Math.max(0, Math.min(1, (cy - r.top) / r.height)) : 0
+    };
+  }
+  var lastMove = 0, downCanvas = null;
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function(){ hydrate(document); });
   else hydrate(document);
+  document.addEventListener('mousedown', function(e) {
+    var hit = findHit(e);
+    if (!isCanvas(hit.el)) return;
+    e.preventDefault();
+    try { hit.el.focus(); } catch(err) {}
+    downCanvas = hit;
+    var rc = relCoords(hit.el, e.clientX, e.clientY);
+    emit({ type: 'pointer', action: 'down', button: e.button, bibId: hit.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
+  }, true);
+  document.addEventListener('mouseup', function(e) {
+    var hit = findHit(e);
+    var target = isCanvas(hit.el) ? hit : downCanvas;
+    if (!target || !isCanvas(target.el)) return;
+    downCanvas = null;
+    var rc = relCoords(target.el, e.clientX, e.clientY);
+    emit({ type: 'pointer', action: 'up', button: e.button, bibId: target.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
+  }, true);
+  document.addEventListener('mousemove', function(e) {
+    var hit = findHit(e);
+    var target = isCanvas(hit.el) ? hit : downCanvas;
+    if (!target || !isCanvas(target.el)) return;
+    var now = Date.now();
+    if (now - lastMove < 45) return;
+    lastMove = now;
+    var rc = relCoords(target.el, e.clientX, e.clientY);
+    emit({ type: 'pointer', action: 'move', bibId: target.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
+  }, true);
+  document.addEventListener('contextmenu', function(e) {
+    var hit = findHit(e);
+    if (!isCanvas(hit.el)) return;
+    e.preventDefault();
+  }, true);
+  document.addEventListener('wheel', function(e) {
+    var hit = findHit(e);
+    if (!isCanvas(hit.el)) return;
+    e.preventDefault();
+    var rc = relCoords(hit.el, e.clientX, e.clientY);
+    emit({ type: 'wheel', bibId: hit.bibId, relX: rc.relX, relY: rc.relY, deltaX: e.deltaX, deltaY: e.deltaY });
+  }, { capture: true, passive: false });
   document.addEventListener('click', function(e) {
     flushInput();
     var hit = findHit(e);
+    if (isCanvas(hit.el)) { e.preventDefault(); return; }
     var tag = hit.el && hit.el.tagName ? hit.el.tagName.toLowerCase() : '';
     if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'option' && tag !== 'label') e.preventDefault();
     emit({ type: 'click', bibId: hit.bibId, x: e.clientX, y: e.clientY });
@@ -472,11 +568,26 @@ export async function serializeFrameRecursive(
     emit({ type: 'change', bibId: hit.bibId, tag: (hit.el.tagName || '').toLowerCase(), value: hit.el.value, checked: typeof hit.el.checked === 'boolean' ? hit.el.checked : undefined });
   }, true);
   document.addEventListener('keydown', function(e) {
+    var hit = findHit(e);
+    var activeCanvas = isCanvas(document.activeElement) || isCanvas(hit.el);
+    if (activeCanvas) {
+      e.preventDefault();
+      var cid = (document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-bib-id')) || hit.bibId;
+      emit({ type: 'keydown', bibId: cid, key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, isCanvas: true });
+      return;
+    }
     if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       flushInput();
-      var hit = findHit(e);
       if (e.key === 'Enter') e.preventDefault();
-      emit({ type: 'keydown', bibId: hit.bibId, key: e.key, value: hit.el && 'value' in hit.el ? hit.el.value : undefined });
+      emit({ type: 'keydown', bibId: hit.bibId, key: e.key, code: e.code, value: hit.el && 'value' in hit.el ? hit.el.value : undefined });
+    }
+  }, true);
+  document.addEventListener('keyup', function(e) {
+    var hit = findHit(e);
+    if (isCanvas(document.activeElement) || isCanvas(hit.el)) {
+      e.preventDefault();
+      var cid = (document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-bib-id')) || hit.bibId;
+      emit({ type: 'keyup', bibId: cid, key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey });
     }
   }, true);
   document.addEventListener('submit', function(e) { e.preventDefault(); }, true);
@@ -510,8 +621,14 @@ export async function serializeFrameRecursive(
         bodyHtml,
         fullDocumentHtml,
         nodeCount,
+        hasStreamCanvas,
       };
     },
-    { frameKey, sid: config.sessionId, assetPath: config.assetPath, childMap: childObj }
+    { frameKey, sid: config.sessionId, assetPath: config.assetPath, childMap: childObj, canvasQuality: quality }
   );
+
+  return {
+    ...res,
+    hasStreamCanvas: res.hasStreamCanvas || childHasStreamCanvas,
+  };
 }

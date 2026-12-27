@@ -68,10 +68,25 @@ export interface BibServerOptions {
   userAgent?: string;
   /**
    * When `true` (default), server Chromium skips downloading fonts/media and
-   * fulfills image requests with a 68-byte 1x1 transparent PNG. The client
-   * browser fetches the real assets directly via `assetPath`.
+   * fulfills HTTP image requests with a 68-byte 1x1 transparent PNG (never
+   * touching `data:` or `blob:` URLs, and automatically bypassed while an
+   * active streaming `<canvas>` is present on the page). The client browser
+   * fetches regular page assets directly via `assetPath`.
    */
   blockServerMedia?: boolean;
+  /**
+   * Target frames-per-second for adaptive `<canvas>` live streaming (such as
+   * HTML5 RDP/VNC/Guacamole Windows remote desktops). Activates automatically
+   * ONLY when the current page contains an active large `<canvas>` and drops
+   * to `0 B/s` whenever the canvas pixels are unchanged or on regular HTML
+   * pages. Set to `0` to disable live canvas streaming. Defaults to `12`.
+   */
+  canvasStreamFps?: number;
+  /**
+   * WebP/JPEG encoding quality (`0.1` to `1.0`) for streamed `<canvas>` frames.
+   * Defaults to `0.75`.
+   */
+  canvasQuality?: number;
   /**
    * Controls how new tabs and popups (`target="_blank"`, `window.open`,
    * `<form target="_blank">`) are handled. Defaults to `'same-page'`.

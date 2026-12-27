@@ -98,11 +98,59 @@ function hydrateCanvas(canvasEl: Element): void {
   img.onload = () => {
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     }
   };
   img.src = src;
+}
+
+function findDocumentForFrameKey(rootDoc: Document, frameKey: string): Document | null {
+  if (!frameKey || frameKey === 'f0') return rootDoc;
+  const iframes = rootDoc.querySelectorAll('iframe[data-bib-frame-key]');
+  for (let i = 0; i < iframes.length; i++) {
+    const ifr = iframes[i] as HTMLIFrameElement;
+    const key = ifr.getAttribute('data-bib-frame-key');
+    const childDoc = ifr.contentDocument;
+    if (!childDoc) continue;
+    if (key === frameKey) return childDoc;
+    const nested = findDocumentForFrameKey(childDoc, frameKey);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/**
+ * Paints a live streamed `canvas_frame` payload directly onto the target
+ * `<canvas>` inside the mirror document (or a nested child `<iframe>`) without
+ * triggering a full DOM snapshot or stylesheet diff.
+ */
+export function paintCanvasFrame(
+  rootDoc: Document,
+  frameKey: string,
+  bibId: string,
+  dataUrl: string,
+  width?: number,
+  height?: number
+): boolean {
+  const targetDoc = findDocumentForFrameKey(rootDoc, frameKey);
+  if (!targetDoc) return false;
+  const el = targetDoc.querySelector(`canvas[data-bib-id="${bibId}"]`) as HTMLCanvasElement | null;
+  if (!el) return false;
+
+  el.setAttribute('data-bib-canvas-img', dataUrl);
+  el.setAttribute('data-bib-canvas-drawn', dataUrl);
+
+  const img = new Image();
+  img.onload = () => {
+    if (width && width > 0 && el.width !== width) el.width = width;
+    if (height && height > 0 && el.height !== height) el.height = height;
+    const ctx = el.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, el.width, el.height);
+    }
+  };
+  img.src = dataUrl;
+  return true;
 }
 
 /**

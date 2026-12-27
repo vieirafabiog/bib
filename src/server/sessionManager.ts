@@ -48,10 +48,18 @@ interface LiveSession {
   historyIndex: number;
   pendingHistoryMove: 'back' | 'forward' | null;
   actionQueue: Promise<void>;
+  canvasInputQueue: Promise<void>;
   frameIdMap: Map<string, Frame>;
   sessionStorageByOrigin: Record<string, Record<string, string>>;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
+  canvasStreamFps: number;
+  canvasQuality: number;
+  activeCanvasStreaming: boolean;
+  canvasStreamTimer: NodeJS.Timeout | null;
+  canvasStreamInFlight: boolean;
+  lastCanvasChangeAt: number;
+  lastCanvasHashes: Map<string, string>;
   mediaBlockedCount: number;
   destroyed: boolean;
 }
@@ -64,6 +72,8 @@ export interface ResolvedServerConfig {
   userAgent: string;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
+  canvasStreamFps: number;
+  canvasQuality: number;
   disconnectGraceMs: number;
   idleTimeoutMs: number;
   maxSessions: number;
@@ -291,6 +301,22 @@ export class BibSessionManager {
         return;
       }
 
+      // High-frequency canvas pointer/wheel/key events run on a dedicated
+      // low-latency ordered queue so mouse movement and typing inside remote
+      // desktop streams (RDP/VNC/Guacamole) never stall behind DOM snapshots.
+      if (
+        msg.type === 'pointer' ||
+        msg.type === 'wheel' ||
+        msg.type === 'keyup' ||
+        (msg.type === 'keydown' && msg.isCanvas)
+      ) {
+        const target = session;
+        target.canvasInputQueue = target.canvasInputQueue
+          .then(() => this.handleCanvasInput(target, msg))
+          .catch(() => {});
+        return;
+      }
+
       const target = session;
       target.actionQueue = target.actionQueue
         .then(() => this.handleClientMessage(target, req, msg))
@@ -399,10 +425,18 @@ export class BibSessionManager {
         historyIndex: -1,
         pendingHistoryMove: null,
         actionQueue: Promise.resolve(),
+        canvasInputQueue: Promise.resolve(),
         frameIdMap: new Map(),
         sessionStorageByOrigin: initialContext ? { ...initialContext.sessionStorageByOrigin } : {},
         blockServerMedia: this.config.blockServerMedia,
         popupPolicy: this.config.popupPolicy,
+        canvasStreamFps: this.config.canvasStreamFps,
+        canvasQuality: this.config.canvasQuality,
+        activeCanvasStreaming: false,
+        canvasStreamTimer: null,
+        canvasStreamInFlight: false,
+        lastCanvasChangeAt: 0,
+        lastCanvasHashes: new Map(),
         mediaBlockedCount: mediaBlockedCounter.count,
         destroyed: false,
       };
@@ -455,6 +489,32 @@ export class BibSessionManager {
       ...(initialContext?.storageState ? { storageState: initialContext.storageState } : {}),
     });
 
+    // Ensure WebGL contexts preserve their drawing buffer so live `<canvas>`
+    // streaming (WebGL-accelerated RDP/VDI viewers) never captures black frames.
+    await context.addInitScript(() => {
+      try {
+        const proto = HTMLCanvasElement.prototype;
+        const origGetContext = proto.getContext;
+        if (origGetContext && !(origGetContext as unknown as { __bibWrapped?: boolean }).__bibWrapped) {
+          const wrapped = function (
+            this: HTMLCanvasElement,
+            contextId: string,
+            options?: Record<string, unknown>
+          ) {
+            if (contextId === 'webgl' || contextId === 'webgl2' || contextId === 'experimental-webgl') {
+              const merged = Object.assign({}, options || {}, { preserveDrawingBuffer: true });
+              return (origGetContext as Function).call(this, contextId, merged);
+            }
+            return (origGetContext as Function).call(this, contextId, options);
+          };
+          (wrapped as unknown as { __bibWrapped?: boolean }).__bibWrapped = true;
+          proto.getContext = wrapped as typeof proto.getContext;
+        }
+      } catch {
+        // Ignore restricted environments
+      }
+    });
+
     // Inject saved sessionStorage entries per origin before any page script executes
     if (initialContext?.sessionStorageByOrigin && Object.keys(initialContext.sessionStorageByOrigin).length > 0) {
       const ssMap = initialContext.sessionStorageByOrigin;
@@ -482,6 +542,13 @@ export class BibSessionManager {
         const r = route.request();
         const rType = r.resourceType();
         const reqUrl = r.url();
+
+        // Never intercept local in-memory data: or blob: URLs (critical for HTML5
+        // RDP/VNC/Guacamole canvas streamers decoding image/video frames via Blob URLs)
+        if (reqUrl.startsWith('blob:') || reqUrl.startsWith('data:')) {
+          await route.continue().catch(() => {});
+          return;
+        }
 
         // Enforce optional server URL policy on document navigations (e.g. SSRF protection)
         if (rType === 'document' && (reqUrl.startsWith('http://') || reqUrl.startsWith('https://'))) {
@@ -520,7 +587,11 @@ export class BibSessionManager {
         }
 
         const liveSess = this.sessions.get(sessionId);
-        const shouldBlock = liveSess ? liveSess.blockServerMedia : blockServerMedia;
+        // Bypass server media blocking automatically while an active streaming `<canvas>`
+        // is present so remote-desktop / VDI image tiles and video streams render cleanly;
+        // regular HTML pages keep Low-RAM mode active.
+        const shouldBlock =
+          (liveSess ? liveSess.blockServerMedia : blockServerMedia) && !liveSess?.activeCanvasStreaming;
         if (shouldBlock) {
           if (rType === 'font' || rType === 'media') {
             mediaBlockedCounter.count++;
@@ -528,7 +599,7 @@ export class BibSessionManager {
             await route.abort().catch(() => {});
             return;
           }
-          if (rType === 'image' && !reqUrl.startsWith('data:')) {
+          if (rType === 'image') {
             mediaBlockedCounter.count++;
             if (liveSess) liveSess.mediaBlockedCount++;
             await route
@@ -627,6 +698,7 @@ export class BibSessionManager {
 
         session.page = popup;
         session.lastSnapshotHash = '';
+        this.syncCanvasStreamState(session, false);
 
         await popup.setViewportSize(session.viewport).catch(() => {});
         await this.attachPageHooks(session, popup);
@@ -912,7 +984,7 @@ export class BibSessionManager {
       session.frameIdMap.clear();
       const snap = await serializeFrameRecursive(
         session.page.mainFrame(),
-        { sessionId: session.id, assetPath: this.config.assetPath },
+        { sessionId: session.id, assetPath: this.config.assetPath, canvasQuality: session.canvasQuality },
         session.frameIdMap,
         0,
         'f0'
@@ -922,6 +994,10 @@ export class BibSessionManager {
       if ((snap.readyState === 'loading' || snap.url === 'about:blank') && snap.bodyHtml.trim().length < 20) {
         return;
       }
+
+      // Activate or deactivate adaptive `<canvas>` live streaming strictly based on
+      // whether the current page (or any nested iframe) renders a large `<canvas>`.
+      this.syncCanvasStreamState(session, snap.hasStreamCanvas);
 
       const styleHashInput = snap.styles.map((s) => `${s.key}|${s.media ?? ''}|${s.content}`).join('\n');
       const hash = crypto
@@ -968,17 +1044,296 @@ export class BibSessionManager {
     }
   }
 
+  private syncCanvasStreamState(session: LiveSession, hasStreamCanvas: boolean): void {
+    const shouldStream = hasStreamCanvas && session.canvasStreamFps > 0 && !session.destroyed;
+    if (shouldStream && !session.activeCanvasStreaming) {
+      session.activeCanvasStreaming = true;
+      session.lastCanvasChangeAt = Date.now();
+      session.lastCanvasHashes.clear();
+      this.scheduleCanvasTick(session, 60);
+    } else if (!shouldStream && session.activeCanvasStreaming) {
+      session.activeCanvasStreaming = false;
+      session.lastCanvasHashes.clear();
+      if (session.canvasStreamTimer) {
+        clearTimeout(session.canvasStreamTimer);
+        session.canvasStreamTimer = null;
+      }
+    }
+  }
+
+  private pokeCanvasStream(session: LiveSession): void {
+    if (!session.activeCanvasStreaming || session.destroyed) return;
+    session.lastCanvasChangeAt = Date.now();
+    if (!session.canvasStreamInFlight) {
+      if (session.canvasStreamTimer) {
+        clearTimeout(session.canvasStreamTimer);
+        session.canvasStreamTimer = null;
+      }
+      this.scheduleCanvasTick(session, 25);
+    }
+  }
+
+  private scheduleCanvasTick(session: LiveSession, delayMs?: number): void {
+    if (!session.activeCanvasStreaming || session.destroyed || session.canvasStreamFps <= 0) return;
+    if (session.canvasStreamTimer) return;
+
+    const baseInterval = Math.max(33, Math.round(1000 / session.canvasStreamFps));
+    const idleForMs = Date.now() - session.lastCanvasChangeAt;
+    const waitMs = delayMs ?? (idleForMs > 1500 ? Math.max(350, baseInterval) : baseInterval);
+
+    session.canvasStreamTimer = setTimeout(() => {
+      session.canvasStreamTimer = null;
+      void this.captureAndPushCanvasFrames(session);
+    }, waitMs);
+  }
+
+  private async captureAndPushCanvasFrames(session: LiveSession): Promise<void> {
+    if (
+      session.destroyed ||
+      !session.activeCanvasStreaming ||
+      !session.socket ||
+      session.socket.destroyed ||
+      session.canvasStreamInFlight
+    ) {
+      if (session.activeCanvasStreaming && !session.destroyed) {
+        this.scheduleCanvasTick(session, 400);
+      }
+      return;
+    }
+
+    session.canvasStreamInFlight = true;
+    let anyChanged = false;
+    let foundAnyCanvas = false;
+
+    try {
+      const quality = Math.max(0.1, Math.min(1, session.canvasQuality));
+      const framesToScan: Array<[string, Frame]> =
+        session.frameIdMap.size > 0 ? Array.from(session.frameIdMap.entries()) : [['f0', session.page.mainFrame()]];
+
+      for (const [fKey, frame] of framesToScan) {
+        if (session.destroyed || !session.socket || session.socket.destroyed) break;
+        if (frame.isDetached()) continue;
+
+        type CanvasCaptureItem = {
+          bibId: string;
+          width: number;
+          height: number;
+          dataUrl?: string;
+          needsScreenshot?: boolean;
+        };
+
+        const items = await frame
+          .evaluate((q: number) => {
+            const out: Array<{
+              bibId: string;
+              width: number;
+              height: number;
+              dataUrl?: string;
+              needsScreenshot?: boolean;
+            }> = [];
+            const canvases = document.querySelectorAll('canvas[data-bib-id]');
+            for (let i = 0; i < canvases.length; i++) {
+              const c = canvases[i] as HTMLCanvasElement;
+              const cw = c.width || 0;
+              const ch = c.height || 0;
+              if (!((cw >= 200 && ch >= 150) || cw * ch >= 30_000)) continue;
+              const rect = c.getBoundingClientRect();
+              if (rect.width < 20 || rect.height < 20) continue;
+              const bibId = c.getAttribute('data-bib-id');
+              if (!bibId) continue;
+
+              try {
+                const maxW = 1600;
+                const maxH = 1000;
+                let source: HTMLCanvasElement = c;
+                if (cw > maxW || ch > maxH) {
+                  const scale = Math.min(maxW / cw, maxH / ch);
+                  const tmp = document.createElement('canvas');
+                  tmp.width = Math.max(1, Math.round(cw * scale));
+                  tmp.height = Math.max(1, Math.round(ch * scale));
+                  const tctx = tmp.getContext('2d');
+                  if (tctx) {
+                    tctx.drawImage(c, 0, 0, tmp.width, tmp.height);
+                    source = tmp;
+                  }
+                }
+                let dataUrl = source.toDataURL('image/webp', q);
+                if (!dataUrl || !dataUrl.startsWith('data:image/webp')) {
+                  dataUrl = source.toDataURL('image/jpeg', q);
+                }
+                if (dataUrl && dataUrl.length < 950_000) {
+                  out.push({ bibId, width: cw, height: ch, dataUrl });
+                } else {
+                  out.push({ bibId, width: cw, height: ch, needsScreenshot: true });
+                }
+              } catch {
+                // OffscreenCanvas transferred to Worker or tainted cross-origin canvas -> fallback to GPU screenshot
+                out.push({ bibId, width: cw, height: ch, needsScreenshot: true });
+              }
+            }
+            return out;
+          }, quality)
+          .catch(() => [] as CanvasCaptureItem[]);
+
+        for (const item of items) {
+          foundAnyCanvas = true;
+          let dataUrl = item.dataUrl;
+
+          if (!dataUrl && item.needsScreenshot) {
+            try {
+              const buf = await frame
+                .locator(`[data-bib-id="${item.bibId}"]`)
+                .first()
+                .screenshot({ type: 'jpeg', quality: Math.max(20, Math.round(quality * 100)), timeout: 1500 });
+              if (buf && buf.length > 0 && buf.length < 750_000) {
+                dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+              }
+            } catch {
+              // Element detached or mid-layout; skip this tick
+            }
+          }
+
+          if (!dataUrl) continue;
+
+          const cacheKey = `${fKey}:${item.bibId}`;
+          const hash = crypto.createHash('md5').update(dataUrl).digest('hex');
+          if (session.lastCanvasHashes.get(cacheKey) !== hash) {
+            session.lastCanvasHashes.set(cacheKey, hash);
+            anyChanged = true;
+            sendWsJson(session.socket, {
+              type: 'canvas_frame',
+              frameKey: fKey,
+              bibId: item.bibId,
+              dataUrl,
+              width: item.width,
+              height: item.height,
+            });
+          }
+        }
+      }
+
+      if (anyChanged) {
+        session.lastCanvasChangeAt = Date.now();
+      } else if (!foundAnyCanvas && Date.now() - session.lastCanvasChangeAt > 3000) {
+        // Canvas disappeared from the DOM -> turn streaming off until a snapshot sees one again
+        this.syncCanvasStreamState(session, false);
+        return;
+      }
+    } catch {
+      // Ignore transient frame navigation errors
+    } finally {
+      session.canvasStreamInFlight = false;
+      if (session.activeCanvasStreaming && !session.destroyed) {
+        this.scheduleCanvasTick(session);
+      }
+    }
+  }
+
+  private async resolveCanvasCoords(
+    s: LiveSession,
+    msg: { bibId?: string | null; frameKey?: string; relX?: number; relY?: number; x?: number; y?: number }
+  ): Promise<{ px: number; py: number } | null> {
+    if (msg.bibId && typeof msg.relX === 'number' && typeof msg.relY === 'number') {
+      const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
+      try {
+        const box = await targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first().boundingBox({ timeout: 800 });
+        if (box && box.width > 0 && box.height > 0) {
+          return {
+            px: box.x + Math.max(0, Math.min(1, msg.relX)) * box.width,
+            py: box.y + Math.max(0, Math.min(1, msg.relY)) * box.height,
+          };
+        }
+      } catch {
+        // Fall through to raw coordinates
+      }
+    }
+    if (typeof msg.x === 'number' && typeof msg.y === 'number') {
+      return { px: msg.x, py: msg.y };
+    }
+    return null;
+  }
+
+  private async handleCanvasInput(
+    s: LiveSession,
+    msg: Extract<ClientToServerMessage, { type: 'pointer' | 'wheel' | 'keydown' | 'keyup' }>
+  ): Promise<void> {
+    if (s.destroyed) return;
+    try {
+      if (msg.type === 'pointer') {
+        const coords = await this.resolveCanvasCoords(s, msg);
+        if (!coords) return;
+        const btn: 'left' | 'middle' | 'right' =
+          msg.button === 2 ? 'right' : msg.button === 1 ? 'middle' : 'left';
+        if (msg.action === 'move') {
+          await s.page.mouse.move(coords.px, coords.py);
+        } else if (msg.action === 'down') {
+          await s.page.mouse.move(coords.px, coords.py);
+          await s.page.mouse.down({ button: btn });
+          this.pokeCanvasStream(s);
+        } else if (msg.action === 'up') {
+          await s.page.mouse.move(coords.px, coords.py);
+          await s.page.mouse.up({ button: btn });
+          this.pokeCanvasStream(s);
+        } else if (msg.action === 'contextmenu') {
+          await s.page.mouse.click(coords.px, coords.py, { button: 'right' });
+          this.pokeCanvasStream(s);
+        }
+        return;
+      }
+
+      if (msg.type === 'wheel') {
+        const coords = await this.resolveCanvasCoords(s, msg);
+        if (coords) {
+          await s.page.mouse.move(coords.px, coords.py);
+        }
+        await s.page.mouse.wheel(msg.deltaX, msg.deltaY);
+        this.pokeCanvasStream(s);
+        return;
+      }
+
+      if (msg.type === 'keydown') {
+        const key = String(msg.key || '');
+        if (!key) return;
+        const mods: string[] = [];
+        if (msg.ctrlKey && key !== 'Control') mods.push('Control');
+        if (msg.altKey && key !== 'Alt') mods.push('Alt');
+        if (msg.shiftKey && key !== 'Shift' && key.length > 1) mods.push('Shift');
+        if (msg.metaKey && key !== 'Meta') mods.push('Meta');
+
+        if (mods.length > 0) {
+          await s.page.keyboard.press([...mods, key].join('+')).catch(() => {});
+        } else {
+          await s.page.keyboard.down(key).catch(() => {});
+        }
+        this.pokeCanvasStream(s);
+        return;
+      }
+
+      if (msg.type === 'keyup') {
+        const key = String(msg.key || '');
+        if (key) {
+          await s.page.keyboard.up(key).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore transient input errors during page navigation
+    }
+  }
+
   private destroySessionInternal(
     session: LiveSession,
     reason: Extract<BibSessionLifecycleEvent, { type: 'destroyed' }>['reason']
   ): void {
     if (session.destroyed) return;
     session.destroyed = true;
+    session.activeCanvasStreaming = false;
     this.sessions.delete(session.id);
 
     if (session.graceTimer) clearTimeout(session.graceTimer);
     if (session.fallbackTimer) clearInterval(session.fallbackTimer);
     if (session.mutationDebounceTimer) clearTimeout(session.mutationDebounceTimer);
+    if (session.canvasStreamTimer) clearTimeout(session.canvasStreamTimer);
+    session.lastCanvasHashes.clear();
 
     void session.context.close().catch(() => {});
     if (session.socket && !session.socket.destroyed) {
@@ -1011,6 +1366,15 @@ export class BibSessionManager {
           }
           if (msg.popupPolicy === 'same-page' || msg.popupPolicy === 'notify-only' || msg.popupPolicy === 'block') {
             s.popupPolicy = msg.popupPolicy;
+          }
+          if (typeof msg.canvasStreamFps === 'number' && Number.isFinite(msg.canvasStreamFps)) {
+            s.canvasStreamFps = Math.max(0, Math.min(30, Math.round(msg.canvasStreamFps)));
+            if (s.canvasStreamFps === 0) {
+              this.syncCanvasStreamState(s, false);
+            }
+          }
+          if (typeof msg.canvasQuality === 'number' && Number.isFinite(msg.canvasQuality)) {
+            s.canvasQuality = Math.max(0.1, Math.min(1, msg.canvasQuality));
           }
           return;
         }
@@ -1064,6 +1428,7 @@ export class BibSessionManager {
           s.context = newCtx;
           s.page = newPage;
           s.pages = [newPage];
+          this.syncCanvasStreamState(s, false);
           s.sessionStorageByOrigin = { ...msg.context.sessionStorageByOrigin };
           s.lastSnapshotHash = '';
           s.lastUrl = '';
@@ -1313,6 +1678,8 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
     blockServerMedia: options.blockServerMedia ?? true,
     popupPolicy: options.popupPolicy ?? 'same-page',
+    canvasStreamFps: Math.max(0, Math.min(30, Math.round(options.canvasStreamFps ?? 12))),
+    canvasQuality: Math.max(0.1, Math.min(1, options.canvasQuality ?? 0.75)),
     disconnectGraceMs: options.disconnectGraceMs ?? 120_000,
     idleTimeoutMs: options.idleTimeoutMs ?? 1_800_000,
     maxSessions: options.maxSessions ?? 50,

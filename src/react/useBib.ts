@@ -46,7 +46,12 @@ export interface UseBibResult {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
-  setOptions: (options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => void;
+  setOptions: (options: {
+    blockServerMedia?: boolean;
+    popupPolicy?: BibPopupPolicy;
+    canvasStreamFps?: number;
+    canvasQuality?: number;
+  }) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -95,6 +100,8 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     sessionId: options.sessionId,
     blockServerMedia: options.blockServerMedia,
     popupPolicy: options.popupPolicy,
+    canvasStreamFps: options.canvasStreamFps,
+    canvasQuality: options.canvasQuality,
     autoReconnect: options.autoReconnect,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs,
     reconnectMaxDelayMs: options.reconnectMaxDelayMs,

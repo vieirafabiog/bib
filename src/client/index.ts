@@ -9,5 +9,11 @@ export {
   type BibClientOptions,
   type BibImportContextOptions,
 } from './client.js';
-export { hydrateNewSubtree, morphChildren, morphNode, reconcileHeadStyles } from './domMorph.js';
+export {
+  hydrateNewSubtree,
+  morphChildren,
+  morphNode,
+  paintCanvasFrame,
+  reconcileHeadStyles,
+} from './domMorph.js';
 export { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';

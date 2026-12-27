@@ -10,7 +10,7 @@ import {
   type PortableUserContext,
   type ServerToClientMessage,
 } from '../protocol/index.js';
-import { morphChildren, reconcileHeadStyles } from './domMorph.js';
+import { morphChildren, paintCanvasFrame, reconcileHeadStyles } from './domMorph.js';
 import { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';
 
 const SHELL_SRCDOC = `<!doctype html>
@@ -41,6 +41,13 @@ export interface BibClientOptions {
    * `'same-page'` (default), `'notify-only'`, or `'block'`.
    */
   popupPolicy?: BibPopupPolicy;
+  /**
+   * Optional per-session target FPS for adaptive live `<canvas>` streaming
+   * (e.g. Windows RDP/VNC/Guacamole viewers). Set `0` to disable. Defaults to server setting (`12`).
+   */
+  canvasStreamFps?: number;
+  /** Optional WebP/JPEG encoding quality (`0.1` to `1.0`) for streamed `<canvas>` frames. */
+  canvasQuality?: number;
   /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
   autoReconnect?: boolean;
   /** Base backoff delay (in ms) before the first reconnect attempt. Defaults to `400`. */
@@ -421,7 +428,12 @@ export class BibClient {
     this.send({ type: 'resize', width, height });
   }
 
-  setOptions(options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }): void {
+  setOptions(options: {
+    blockServerMedia?: boolean;
+    popupPolicy?: BibPopupPolicy;
+    canvasStreamFps?: number;
+    canvasQuality?: number;
+  }): void {
     this.send({ type: 'set_options', ...options });
   }
 
@@ -695,7 +707,9 @@ export class BibClient {
         if (
           (typeof this.options.blockServerMedia === 'boolean' &&
             this.options.blockServerMedia !== msg.blockServerMedia) ||
-          (this.options.popupPolicy && this.options.popupPolicy !== msg.popupPolicy)
+          (this.options.popupPolicy && this.options.popupPolicy !== msg.popupPolicy) ||
+          typeof this.options.canvasStreamFps === 'number' ||
+          typeof this.options.canvasQuality === 'number'
         ) {
           ws.send(
             JSON.stringify({
@@ -704,6 +718,12 @@ export class BibClient {
                 ? { blockServerMedia: this.options.blockServerMedia }
                 : {}),
               ...(this.options.popupPolicy ? { popupPolicy: this.options.popupPolicy } : {}),
+              ...(typeof this.options.canvasStreamFps === 'number'
+                ? { canvasStreamFps: this.options.canvasStreamFps }
+                : {}),
+              ...(typeof this.options.canvasQuality === 'number'
+                ? { canvasQuality: this.options.canvasQuality }
+                : {}),
             })
           );
         }
@@ -774,6 +794,14 @@ export class BibClient {
         this.updateHistory(msg.canGoBack, msg.canGoForward);
         this.emit('stats', this.stats);
         this.emit('load', { url: msg.url, title: msg.title, isNavigation: msg.isNavigation });
+        return;
+      }
+
+      case 'canvas_frame': {
+        const doc = this.iframe?.contentDocument;
+        if (doc) {
+          paintCanvasFrame(doc, msg.frameKey, msg.bibId, msg.dataUrl, msg.width, msg.height);
+        }
         return;
       }
 

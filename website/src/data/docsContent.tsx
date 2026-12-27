@@ -415,17 +415,23 @@ process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);`}
         />
 
-        <h2>Low-RAM server mode</h2>
+        <h2>Low-RAM server mode &amp; live canvas streaming</h2>
         <p>
           With <code>blockServerMedia: true</code> (enabled by default), server Chromium skips
-          downloading web fonts and media files and fulfills image requests with a 68-byte 1x1
-          transparent PNG. Meanwhile, the user&apos;s browser fetches the real high-resolution
-          images and fonts through <code>/__bib_asset__</code>.
+          downloading web fonts and media files and fulfills HTTP image requests with a 68-byte 1x1
+          transparent PNG (in-memory <code>blob:</code> and <code>data:</code> URLs are never
+          blocked). Meanwhile, the user&apos;s browser fetches the real high-resolution images and
+          fonts through <code>/__bib_asset__</code>.
         </p>
         <p>
-          If a particular site draws images onto a server-side <code>&lt;canvas&gt;</code>, you can
-          turn media blocking off globally or per session with{' '}
-          <code>client.setOptions({'{ blockServerMedia: false }'})</code>.
+          Regular HTML pages stream zero video. If a site legitimately streams a live remote desktop
+          or video inside a large <code>&lt;canvas&gt;</code> (such as HTML5 Windows RDP, Guacamole,
+          or noVNC), <code>bib</code> automatically activates an adaptive WebP{' '}
+          <code>canvas_frame</code> channel (default <code>canvasStreamFps: 12</code>,{' '}
+          <code>canvasQuality: 0.75</code>) with full mouse, right-click, wheel, and keyboard
+          forwarding — and drops back to <code>0 B/s</code> whenever the canvas is idle or the user
+          navigates back to a normal page. Set <code>canvasStreamFps: 0</code> to disable live
+          canvas streaming.
         </p>
 
         <h2>Deploying behind a reverse proxy</h2>
@@ -712,7 +718,9 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>wsPath</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>WebSocket upgrade path</td></tr>
               <tr><td><code>assetPath</code></td><td><code>&apos;/__bib_asset__&apos;</code></td><td>Authenticated asset streaming path</td></tr>
               <tr><td><code>executablePath</code></td><td>auto</td><td>Custom Chrome/Chromium binary path</td></tr>
-              <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG on server</td></tr>
+              <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG for HTTP images on server (auto-paused on active canvas streams)</td></tr>
+              <tr><td><code>canvasStreamFps</code></td><td><code>12</code></td><td>Target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
+              <tr><td><code>canvasQuality</code></td><td><code>0.75</code></td><td>WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>popupPolicy</code></td><td><code>&apos;same-page&apos;</code></td><td>How new-tab redirects (<code>target=&quot;_blank&quot;</code>, <code>window.open</code>) are handled</td></tr>
               <tr><td><code>disconnectGraceMs</code></td><td><code>120000</code></td><td>Time (ms) to keep session alive on WS drop</td></tr>
               <tr><td><code>idleTimeoutMs</code></td><td><code>1800000</code></td><td>Inactivity reaper timeout in ms (<code>0</code> disables)</td></tr>
@@ -741,6 +749,8 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>initialUrl</code></td><td>—</td><td>URL opened automatically on first connect</td></tr>
               <tr><td><code>initialContext</code></td><td>—</td><td>Saved context imported on first fresh connect</td></tr>
               <tr><td><code>popupPolicy</code></td><td>server default</td><td>Override popup policy (<code>&apos;same-page&apos;</code>, <code>&apos;notify-only&apos;</code>, <code>&apos;block&apos;</code>)</td></tr>
+              <tr><td><code>canvasStreamFps</code></td><td>server default</td><td>Override target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
+              <tr><td><code>canvasQuality</code></td><td>server default</td><td>Override WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>
               <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
               <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>

@@ -39,6 +39,19 @@ export function attachMirrorEventBridge(
   let lastHoverId: string | null = null;
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCanvasMoveAt = 0;
+  let activeDownCanvas: { bibId: string | null; el: Element } | null = null;
+
+  const isCanvasEl = (el: Element | null | undefined): el is HTMLCanvasElement =>
+    Boolean(el && el.tagName && el.tagName.toLowerCase() === 'canvas');
+
+  const getRelCoords = (el: Element, clientX: number, clientY: number) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      relX: rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0,
+      relY: rect.height > 0 ? Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)) : 0,
+    };
+  };
 
   const flushPendingInput = () => {
     if (!pendingInput) return;
@@ -48,9 +61,104 @@ export function attachMirrorEventBridge(
     send({ type: 'input', bibId: current.bibId, frameKey: 'f0', value: current.value });
   };
 
+  const onMouseDown = (e: MouseEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    if (!isCanvasEl(hit.el)) return;
+    flushPendingInput();
+    e.preventDefault();
+    try {
+      (hit.el as HTMLElement).focus();
+    } catch {
+      // Ignore focus errors in headless environments
+    }
+    activeDownCanvas = { bibId: hit.bibId, el: hit.el };
+    const { relX, relY } = getRelCoords(hit.el, e.clientX, e.clientY);
+    send({
+      type: 'pointer',
+      action: 'down',
+      button: e.button,
+      bibId: hit.bibId,
+      frameKey: 'f0',
+      relX,
+      relY,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
+  const onMouseUp = (e: MouseEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    const target = isCanvasEl(hit.el) ? { bibId: hit.bibId, el: hit.el } : activeDownCanvas;
+    if (!target || !isCanvasEl(target.el)) return;
+    activeDownCanvas = null;
+    const { relX, relY } = getRelCoords(target.el, e.clientX, e.clientY);
+    send({
+      type: 'pointer',
+      action: 'up',
+      button: e.button,
+      bibId: target.bibId,
+      frameKey: 'f0',
+      relX,
+      relY,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
+  const onMouseMove = (e: MouseEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    const target = isCanvasEl(hit.el) ? { bibId: hit.bibId, el: hit.el } : activeDownCanvas;
+    if (!target || !isCanvasEl(target.el)) return;
+    const now = Date.now();
+    if (now - lastCanvasMoveAt < 45) return;
+    lastCanvasMoveAt = now;
+    const { relX, relY } = getRelCoords(target.el, e.clientX, e.clientY);
+    send({
+      type: 'pointer',
+      action: 'move',
+      bibId: target.bibId,
+      frameKey: 'f0',
+      relX,
+      relY,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  };
+
+  const onContextMenu = (e: MouseEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    if (!isCanvasEl(hit.el)) return;
+    // Suppress the host browser's context menu; mousedown/mouseup (button=2)
+    // already deliver the native right-click + contextmenu event to the remote canvas.
+    e.preventDefault();
+  };
+
+  const onWheel = (e: WheelEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    if (!isCanvasEl(hit.el)) return;
+    e.preventDefault();
+    const { relX, relY } = getRelCoords(hit.el, e.clientX, e.clientY);
+    send({
+      type: 'wheel',
+      bibId: hit.bibId,
+      frameKey: 'f0',
+      relX,
+      relY,
+      x: e.clientX,
+      y: e.clientY,
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+    });
+  };
+
   const onClick = (e: MouseEvent) => {
     flushPendingInput();
     const hit = findBibTargetFromEvent(e);
+    // Canvas clicks are already delivered natively via mousedown + mouseup pointer events
+    if (isCanvasEl(hit.el)) {
+      e.preventDefault();
+      return;
+    }
     const tag = hit.el?.tagName ? hit.el.tagName.toLowerCase() : '';
     if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'option' && tag !== 'label') {
       e.preventDefault();
@@ -120,6 +228,27 @@ export function attachMirrorEventBridge(
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    const activeEl = doc.activeElement;
+    if (isCanvasEl(activeEl) || isCanvasEl(hit.el)) {
+      e.preventDefault();
+      const canvasBibId =
+        (isCanvasEl(activeEl) ? activeEl.getAttribute('data-bib-id') : null) || hit.bibId;
+      send({
+        type: 'keydown',
+        bibId: canvasBibId,
+        frameKey: 'f0',
+        key: e.key,
+        code: e.code,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
+        isCanvas: true,
+      });
+      return;
+    }
+
     if (
       e.key === 'Enter' ||
       e.key === 'Escape' ||
@@ -128,7 +257,6 @@ export function attachMirrorEventBridge(
       e.key === 'ArrowUp'
     ) {
       flushPendingInput();
-      const hit = findBibTargetFromEvent(e);
       if (e.key === 'Enter') e.preventDefault();
       const elAny = hit.el as HTMLInputElement | null;
       send({
@@ -136,7 +264,29 @@ export function attachMirrorEventBridge(
         bibId: hit.bibId,
         frameKey: 'f0',
         key: e.key,
+        code: e.code,
         value: elAny && 'value' in elAny ? elAny.value : undefined,
+      });
+    }
+  };
+
+  const onKeyUp = (e: KeyboardEvent) => {
+    const hit = findBibTargetFromEvent(e);
+    const activeEl = doc.activeElement;
+    if (isCanvasEl(activeEl) || isCanvasEl(hit.el)) {
+      e.preventDefault();
+      const canvasBibId =
+        (isCanvasEl(activeEl) ? activeEl.getAttribute('data-bib-id') : null) || hit.bibId;
+      send({
+        type: 'keyup',
+        bibId: canvasBibId,
+        frameKey: 'f0',
+        key: e.key,
+        code: e.code,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey,
       });
     }
   };
@@ -177,12 +327,18 @@ export function attachMirrorEventBridge(
     e.preventDefault();
   };
 
+  doc.addEventListener('mousedown', onMouseDown, true);
+  doc.addEventListener('mouseup', onMouseUp, true);
+  doc.addEventListener('mousemove', onMouseMove, true);
+  doc.addEventListener('contextmenu', onContextMenu, true);
+  doc.addEventListener('wheel', onWheel, { capture: true, passive: false });
   doc.addEventListener('click', onClick, true);
   doc.addEventListener('dblclick', onDblClick, true);
   doc.addEventListener('mouseover', onMouseOver, true);
   doc.addEventListener('input', onInput, true);
   doc.addEventListener('change', onChange, true);
   doc.addEventListener('keydown', onKeyDown, true);
+  doc.addEventListener('keyup', onKeyUp, true);
   doc.addEventListener('scroll', onElementScroll, true);
   doc.addEventListener('submit', onSubmit, true);
   win.addEventListener('scroll', onWindowScroll, { passive: true });
@@ -196,13 +352,20 @@ export function attachMirrorEventBridge(
       pendingInput = null;
       hoverTimer = null;
       scrollTimer = null;
+      activeDownCanvas = null;
 
+      doc.removeEventListener('mousedown', onMouseDown, true);
+      doc.removeEventListener('mouseup', onMouseUp, true);
+      doc.removeEventListener('mousemove', onMouseMove, true);
+      doc.removeEventListener('contextmenu', onContextMenu, true);
+      doc.removeEventListener('wheel', onWheel, true);
       doc.removeEventListener('click', onClick, true);
       doc.removeEventListener('dblclick', onDblClick, true);
       doc.removeEventListener('mouseover', onMouseOver, true);
       doc.removeEventListener('input', onInput, true);
       doc.removeEventListener('change', onChange, true);
       doc.removeEventListener('keydown', onKeyDown, true);
+      doc.removeEventListener('keyup', onKeyUp, true);
       doc.removeEventListener('scroll', onElementScroll, true);
       doc.removeEventListener('submit', onSubmit, true);
       win.removeEventListener('scroll', onWindowScroll);

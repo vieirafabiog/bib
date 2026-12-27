@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   BibClient,
   morphChildren,
+  paintCanvasFrame,
   reconcileHeadStyles,
 } from '../../src/client/index.js';
 import {
@@ -149,6 +150,15 @@ describe('bib/client — Zero-flicker DOM morphing & head style reconciliation',
     expect(doc.getElementById('link')?.tagName).toBe('A');
     expect(doc.getElementById('frm')?.tagName).toBe('FORM');
     expect(doc.body.children.length).toBe(3);
+  });
+
+  it('paints live canvas_frame updates directly onto matching canvas elements', () => {
+    const doc = createHtmlDoc('<canvas data-bib-id="f0_9" width="640" height="400"></canvas>');
+    const ok = paintCanvasFrame(doc, 'f0', 'f0_9', 'data:image/webp;base64,AAAA', 640, 400);
+    expect(ok).toBe(true);
+    const cv = doc.querySelector('canvas[data-bib-id="f0_9"]');
+    expect(cv?.getAttribute('data-bib-canvas-img')).toBe('data:image/webp;base64,AAAA');
+    expect(paintCanvasFrame(doc, 'f0', 'f0_missing', 'data:image/webp;base64,BBBB')).toBe(false);
   });
 });
 

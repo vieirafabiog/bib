@@ -220,6 +220,74 @@ const OAUTH_CALLBACK_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const RDP_CANVAS_HTML = `<!doctype html>
+<html>
+<head><title>Windows Remote Canvas Stream</title></head>
+<body style="margin:0;background:#111;color:#fff;font-family:sans-serif;">
+  <canvas id="rdp-screen" width="640" height="360" style="display:block;border:1px solid #334155;"></canvas>
+  <div id="rdp-state">clicks=0|rclicks=0|wheel=0|keys=|blobs=0</div>
+  <script>
+    const cv = document.getElementById('rdp-screen');
+    const ctx = cv.getContext('2d');
+    const stateEl = document.getElementById('rdp-state');
+    let tick = 0, clicks = 0, rclicks = 0, wheelCount = 0, keys = '', blobsDrawn = 0;
+
+    function syncLabel() {
+      stateEl.textContent = 'clicks=' + clicks + '|rclicks=' + rclicks + '|wheel=' + wheelCount + '|keys=' + keys + '|blobs=' + blobsDrawn;
+    }
+
+    // Draw live frames using Blob URLs (like Guacamole / noVNC / HTML5 RDP) without mutating the DOM!
+    const svgFrame = (n) => '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="' +
+      (n % 2 === 0 ? '#0369a1' : '#0f766e') +
+      '"/><rect x="' + (20 + (n * 35) % 450) + '" y="60" width="120" height="80" fill="#f8fafc"/><text x="30" y="38" fill="#fff" font-size="24">WIN FRAME ' + n + '</text></svg>';
+
+    function drawBlobFrame() {
+      tick++;
+      const blob = new Blob([svgFrame(tick)], { type: 'image/svg+xml' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, 640, 360);
+        URL.revokeObjectURL(url);
+        blobsDrawn++;
+        if (blobsDrawn <= 1) syncLabel();
+      };
+      img.src = url;
+    }
+
+    drawBlobFrame();
+    const timer = setInterval(() => {
+      if (tick >= 8) {
+        clearInterval(timer);
+        return;
+      }
+      drawBlobFrame();
+    }, 140);
+
+    cv.addEventListener('mousedown', (e) => {
+      if (e.button === 0) clicks++;
+      syncLabel();
+    });
+    cv.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      rclicks++;
+      syncLabel();
+    });
+    cv.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (e.deltaY !== 0) wheelCount++;
+      syncLabel();
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key.length === 1) {
+        keys += e.key;
+        syncLabel();
+      }
+    });
+  </script>
+</body>
+</html>`;
+
 const NESTED_HOST_HTML = `<!doctype html>
 <html>
 <head><title>Nested Host</title></head>
@@ -383,6 +451,12 @@ async function run() {
     if (pathname === '/target/oauth-callback') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(OAUTH_CALLBACK_HTML);
+      return;
+    }
+    if (pathname === '/target/rdp-canvas') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(RDP_CANVAS_HTML);
       return;
     }
     if (pathname === '/target/nested-host') {
@@ -951,7 +1025,78 @@ async function run() {
     }
 
     // =========================================================================
-    // Scenario 9: Parallel Multi-Session Isolation & Clean Teardown
+    // Scenario 9: Live <canvas> Video/RDP Streaming (Blob tiles + WebP + Mouse/Wheel/Keyboard)
+    // =========================================================================
+    {
+      await page.evaluate((u) => {
+        window.__bib.setOptions({ canvasStreamFps: 12, canvasQuality: 0.75 });
+        window.__bib.navigate(u);
+      }, `${origin}/target/rdp-canvas`);
+
+      await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: Boolean(document.getElementById('rdp-screen')) }),
+        null,
+        10_000
+      );
+
+      // Observe distinct live streamed canvas_frame updates arriving WITHOUT DOM mutations
+      const frame = await getMirrorFrame(page, '#vp1');
+      const seenFrames = new Set();
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < 2500 && seenFrames.size < 3) {
+        const src = await frame.evaluate(
+          () => document.getElementById('rdp-screen')?.getAttribute('data-bib-canvas-img') || ''
+        );
+        if (src && src.startsWith('data:image/')) {
+          seenFrames.add(src);
+        }
+        await page.waitForTimeout(100);
+      }
+
+      // Exercise full remote-desktop controls directly on the mirrored <canvas>:
+      // left-click (focuses canvas), right-click (contextmenu), wheel scroll, and keyboard typing!
+      const canvasLoc = frame.locator('#rdp-screen');
+      await canvasLoc.click({ position: { x: 100, y: 100 } });
+      await canvasLoc.click({ button: 'right', position: { x: 120, y: 120 } });
+      const box = await canvasLoc.boundingBox();
+      if (box) {
+        await page.mouse.move(box.x + 150, box.y + 150);
+        await page.mouse.wheel(0, 120);
+      }
+      await page.keyboard.type('win');
+
+      const controlsOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const txt = document.getElementById('rdp-state')?.textContent || '';
+          const ok =
+            txt.includes('clicks=1') &&
+            txt.includes('rclicks=1') &&
+            txt.includes('wheel=1') &&
+            txt.includes('keys=win') &&
+            !txt.includes('blobs=0');
+          return { ok, txt };
+        },
+        null,
+        8000
+      );
+
+      const isWebpOrJpeg = Array.from(seenFrames).some(
+        (f) => f.startsWith('data:image/webp') || f.startsWith('data:image/jpeg')
+      );
+      const passed = seenFrames.size >= 3 && isWebpOrJpeg && controlsOk.ok;
+      record(
+        'Scenario 9: Live <canvas> Streaming (Blob Tiles + WebP Frames + Mouse/RightClick/Wheel/Keys)',
+        passed,
+        `distinctFrames=${seenFrames.size}, webpOrJpeg=${isWebpOrJpeg}, state="${controlsOk.txt || ''}"`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 10: Parallel Multi-Session Isolation & Clean Teardown
     // =========================================================================
     {
       const sid1 = await page.evaluate(() => window.__bib.sessionId);
@@ -994,7 +1139,7 @@ async function run() {
         statsAfterDestroy.activeSessions === 0 &&
         pageErrors.length === 0;
       record(
-        'Scenario 9: Parallel Multi-Session Isolation & Clean Teardown',
+        'Scenario 10: Parallel Multi-Session Isolation & Clean Teardown',
         passed,
         `sid1!=sid2(${sid1 !== sid2}), isolated="${isolated.val}", active=${statsBeforeDestroy.activeSessions}->${statsAfterDestroy.activeSessions}, pageErrors=${pageErrors.length}`
       );

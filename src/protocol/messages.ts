@@ -128,6 +128,15 @@ export type ServerToClientMessage =
       mediaBlockedCount: number;
     }
   | {
+      type: 'canvas_frame';
+      frameKey: string;
+      bibId: string;
+      /** WebP or JPEG data URL of the updated `<canvas>` frame. */
+      dataUrl: string;
+      width: number;
+      height: number;
+    }
+  | {
       type: 'context_exported';
       requestId?: string;
       context: PortableUserContext;
@@ -183,7 +192,54 @@ export type ClientToServerMessage =
       checked?: boolean;
       tag?: string;
     }
-  | { type: 'keydown'; bibId?: string | null; frameKey?: string; key: string; value?: string }
+  | {
+      type: 'keydown';
+      bibId?: string | null;
+      frameKey?: string;
+      key: string;
+      code?: string;
+      value?: string;
+      ctrlKey?: boolean;
+      shiftKey?: boolean;
+      altKey?: boolean;
+      metaKey?: boolean;
+      /** `true` when dispatched while a `<canvas>` element owns keyboard focus. */
+      isCanvas?: boolean;
+    }
+  | {
+      type: 'keyup';
+      bibId?: string | null;
+      frameKey?: string;
+      key: string;
+      code?: string;
+      ctrlKey?: boolean;
+      shiftKey?: boolean;
+      altKey?: boolean;
+      metaKey?: boolean;
+    }
+  | {
+      type: 'pointer';
+      action: 'down' | 'up' | 'move' | 'contextmenu';
+      button?: number;
+      bibId?: string | null;
+      frameKey?: string;
+      /** Normalized coordinates (`0..1`) relative to the target element bounding box. */
+      relX?: number;
+      relY?: number;
+      x?: number;
+      y?: number;
+    }
+  | {
+      type: 'wheel';
+      bibId?: string | null;
+      frameKey?: string;
+      relX?: number;
+      relY?: number;
+      x?: number;
+      y?: number;
+      deltaX: number;
+      deltaY: number;
+    }
   | {
       type: 'scroll';
       bibId?: string | null;
@@ -198,7 +254,13 @@ export type ClientToServerMessage =
       context: PortableUserContext;
       navigateToLastUrl?: boolean;
     }
-  | { type: 'set_options'; blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }
+  | {
+      type: 'set_options';
+      blockServerMedia?: boolean;
+      popupPolicy?: BibPopupPolicy;
+      canvasStreamFps?: number;
+      canvasQuality?: number;
+    }
   | { type: 'ping'; ts: number }
   | { type: 'destroy' };
 
@@ -206,6 +268,7 @@ const SERVER_MESSAGE_TYPES = new Set<string>([
   'ready',
   'navigating',
   'snapshot',
+  'canvas_frame',
   'context_exported',
   'context_imported',
   'pong',
@@ -227,6 +290,9 @@ const CLIENT_MESSAGE_TYPES = new Set<string>([
   'input',
   'change',
   'keydown',
+  'keyup',
+  'pointer',
+  'wheel',
   'scroll',
   'export_context',
   'import_context',

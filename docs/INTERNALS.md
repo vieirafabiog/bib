@@ -114,7 +114,9 @@ single monolithic HTML string:
 5. **Live browser state**: Copies live `.value` / `.checked` / selected
    `<option>` values into attributes (since DOM attributes do not reflect user
    edits), serializes open Shadow DOM trees into `<template data-bib-shadow="open">`,
-   and captures bounded `<canvas>` elements as PNG data URLs (`data-bib-canvas-img`).
+   captures `<canvas>` elements as scaled WebP data URLs (`data-bib-canvas-img`),
+   adds `tabindex="0"` for canvas keyboard focus, and returns `hasStreamCanvas`
+   whenever the frame or a nested child frame contains a large streaming `<canvas>`.
 
 ### Session Lifecycle, FIFO Queue & Real-Time Updates (`sessionManager.ts`)
 
@@ -159,7 +161,22 @@ Each `LiveSession` coordinates four mechanisms:
      nested XFO/CSP-blocked iframes load inside Chromium.
    - When `blockServerMedia` is `true`, aborts `font`/`media` requests and
      fulfills `image` requests with a 68-byte 1x1 transparent PNG (`TINY_PNG`).
-6. **Grace window & idle reaper**: Closing a WebSocket detaches `session.socket`
+6. **Adaptive live `<canvas>` streaming (`captureAndPushCanvasFrames` & `canvasInputQueue`)**:
+   - Stays completely off (`0` timers, `0 B/s`) on normal HTML pages (`hasStreamCanvas === false`).
+   - When a page or nested `<iframe>` renders a large `<canvas>` (e.g. Windows
+     HTML5 RDP / Guacamole / noVNC), `syncCanvasStreamState()` starts a
+     non-overlapping loop at `canvasStreamFps` (default 12 FPS, backing off to
+     350ms when idle), encoding changed canvases as WebP (or falling back to
+     Playwright `locator.screenshot()` for `OffscreenCanvas` Web Workers /
+     tainted canvases) and sending compact `{ type: 'canvas_frame', frameKey,
+     bibId, dataUrl, width, height }` messages only when the MD5 hash changes.
+   - `context.addInitScript()` wraps `HTMLCanvasElement.prototype.getContext` to
+     enable `preserveDrawingBuffer: true` for WebGL contexts, and `context.route`
+     always passes `blob:`/`data:` URLs through untouched.
+   - Canvas `pointer`, `wheel`, and keyboard (`keydown`/`keyup`) events run on a
+     dedicated low-latency `canvasInputQueue` using normalized `relX`/`relY`
+     bounding-box coordinates so scaled desktop and mobile screens map accurately.
+7. **Grace window & idle reaper**: Closing a WebSocket detaches `session.socket`
    and starts a `disconnectGraceMs` timer (default 120s). If the client
    reconnects with `?sid=<id>` before expiry, the timer cancels, `resumed: true`
    is sent, and an immediate snapshot resyncs the client. A background unref'd
@@ -250,5 +267,5 @@ the parsed incoming `<template>`:
 
 `npm run test:e2e` spins up a self-contained local HTTP server serving the real
 compiled `dist/client/index.js` bundle alongside `dist/server/index.js` and
-launches headless Chrome to verify all 9 end-to-end scenarios deterministically
+launches headless Chrome to verify all 10 end-to-end scenarios deterministically
 without relying on external internet availability.

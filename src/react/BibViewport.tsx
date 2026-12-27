@@ -17,7 +17,12 @@ export interface BibViewportHandle {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
-  setOptions: (options: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => void;
+  setOptions: (options: {
+    blockServerMedia?: boolean;
+    popupPolicy?: BibPopupPolicy;
+    canvasStreamFps?: number;
+    canvasQuality?: number;
+  }) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -68,6 +73,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     sessionId,
     blockServerMedia,
     popupPolicy,
+    canvasStreamFps,
+    canvasQuality,
     autoReconnect,
     reconnectBaseDelayMs,
     reconnectMaxDelayMs,
@@ -100,6 +107,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     sessionId,
     blockServerMedia,
     popupPolicy,
+    canvasStreamFps,
+    canvasQuality,
     autoReconnect,
     reconnectBaseDelayMs,
     reconnectMaxDelayMs,
@@ -142,11 +151,18 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     }
   }, [url, bib.navigate]);
 
-  // Sync dynamic `blockServerMedia` or `popupPolicy` prop changes without recreating the session
+  // Sync dynamic option prop changes without recreating the session
   const lastMediaOptRef = useRef<boolean | undefined>(blockServerMedia);
   const lastPopupPolicyRef = useRef<BibPopupPolicy | undefined>(popupPolicy);
+  const lastCanvasFpsRef = useRef<number | undefined>(canvasStreamFps);
+  const lastCanvasQualityRef = useRef<number | undefined>(canvasQuality);
   useEffect(() => {
-    const patch: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy } = {};
+    const patch: {
+      blockServerMedia?: boolean;
+      popupPolicy?: BibPopupPolicy;
+      canvasStreamFps?: number;
+      canvasQuality?: number;
+    } = {};
     if (typeof blockServerMedia === 'boolean' && blockServerMedia !== lastMediaOptRef.current) {
       lastMediaOptRef.current = blockServerMedia;
       patch.blockServerMedia = blockServerMedia;
@@ -155,10 +171,23 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       lastPopupPolicyRef.current = popupPolicy;
       patch.popupPolicy = popupPolicy;
     }
-    if (patch.blockServerMedia !== undefined || patch.popupPolicy !== undefined) {
+    if (typeof canvasStreamFps === 'number' && canvasStreamFps !== lastCanvasFpsRef.current) {
+      lastCanvasFpsRef.current = canvasStreamFps;
+      patch.canvasStreamFps = canvasStreamFps;
+    }
+    if (typeof canvasQuality === 'number' && canvasQuality !== lastCanvasQualityRef.current) {
+      lastCanvasQualityRef.current = canvasQuality;
+      patch.canvasQuality = canvasQuality;
+    }
+    if (
+      patch.blockServerMedia !== undefined ||
+      patch.popupPolicy !== undefined ||
+      patch.canvasStreamFps !== undefined ||
+      patch.canvasQuality !== undefined
+    ) {
       bib.setOptions(patch);
     }
-  }, [blockServerMedia, popupPolicy, bib.setOptions]);
+  }, [blockServerMedia, popupPolicy, canvasStreamFps, canvasQuality, bib.setOptions]);
 
   useImperativeHandle(
     ref,
