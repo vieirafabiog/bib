@@ -390,8 +390,8 @@ When a target site legitimately renders a live remote desktop or video stream in
 | Tier | Mode | Backend Load | When Selected Automatically (`streamMode: 'auto'`) |
 |---|---|---|---|
 | **0** | `dom` | `0` video / `0 B/s` idle | Every regular HTML/CSS page without an active streaming `<canvas>` |
-| **1** | `native-iframe` | **0% CPU / 0 B/s** (100% client) | Streaming URL allows framing (no `X-Frame-Options` / restrictive `frame-ancestors`) and needs no server-only `HttpOnly` cookies |
-| **2** | `server-webrtc` | Low (direct Chromium WebRTC, **0% Node encoding**) | Framing is blocked or session requires server `HttpOnly` cookies, and peer-to-peer WebRTC connects within 3 seconds (`canvas.captureStream()`) |
+| **1** | `native-iframe` | **0% CPU / 0 B/s** (100% client) | Opt-in via `streamMode: 'client'` (or `shouldOffloadStream` returning `'client'`) when the streaming URL allows framing and does not depend on server session state |
+| **2** | `server-webrtc` | Low (direct Chromium WebRTC, **0% Node encoding**) | Default in `streamMode: 'auto'` — preserves 100% of server cookies/`localStorage`/popup capture and streams `canvas.captureStream()` directly to the client |
 | **3** | `server-canvas` | Moderate (WebP/GPU over WebSocket, `0 B/s` idle) | Automatic fallback if corporate firewall blocks UDP/WebRTC, canvas uses `OffscreenCanvas`/tainted source, or `streamMode: 'server-canvas'` is set |
 
 Every server-backed tier includes:

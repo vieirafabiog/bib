@@ -1063,9 +1063,9 @@ async function run() {
     //   Tier 0: dom (automatic teardown when returning to a regular HTML page)
     // =========================================================================
     {
-      // Tier 1: Embeddable canvas on clean origin (localhost, zero HttpOnly cookies, no XFO) -> native-iframe!
+      // Tier 1: Opt-in client offload (`streamMode: 'client'`) on clean embeddable origin -> native-iframe!
       await page.evaluate((u) => {
-        window.__bib.setOptions({ streamMode: 'auto', canvasStreamFps: 12, canvasQuality: 0.75 });
+        window.__bib.setOptions({ streamMode: 'client', canvasStreamFps: 12, canvasQuality: 0.75 });
         window.__bib.navigate(u);
       }, `http://localhost:${port}/target/embeddable-canvas`);
 
@@ -1075,8 +1075,9 @@ async function run() {
       );
       const tier1Ok = offloadSrc.includes('/target/embeddable-canvas');
 
-      // Tier 2: XFO: DENY canvas -> auto-cascades to server-webrtc (Chromium WebRTC -> <canvas>)!
+      // Tier 2: Default `streamMode: 'auto'` on XFO: DENY canvas -> server-webrtc (Chromium WebRTC -> <canvas>)!
       await page.evaluate((u) => {
+        window.__bib.setOptions({ streamMode: 'auto' });
         window.__bib.navigate(u);
       }, `${origin}/target/rdp-canvas`);
 

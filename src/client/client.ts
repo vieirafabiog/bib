@@ -684,6 +684,8 @@ export class BibClient {
     this.teardownOffloadIframe();
     const ifr = this.container.ownerDocument.createElement('iframe');
     ifr.setAttribute('data-bib-offload', 'native-iframe');
+    // Prevent the offloaded page from escaping via window.open or top-level navigation
+    ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-pointer-lock');
     ifr.setAttribute('allow', 'fullscreen; clipboard-read; clipboard-write; autoplay');
     ifr.setAttribute('allowfullscreen', '');
     ifr.style.width = '100%';

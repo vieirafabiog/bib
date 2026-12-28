@@ -1336,8 +1336,11 @@ export class BibSessionManager {
       return;
     }
 
-    // Tier 1: 100% Client Offload via native <iframe> (0% server CPU & bandwidth!)
-    if ((effectivePref === 'auto' || effectivePref === 'client') && canNativeIframe) {
+    // Tier 1: 100% Client Offload via native <iframe> (0% server CPU & bandwidth).
+    // Opt-in via `streamMode: 'client'` or `shouldOffloadStream` returning `'client'`
+    // so authenticated sessions (cookies/localStorage/sessionStorage) in `'auto'`
+    // mode are never unexpectedly detached from the server Chromium context.
+    if (effectivePref === 'client' && canNativeIframe) {
       session.activeCanvasStreaming = false;
       this.stopCanvasPollLoop(session);
       await this.closeActiveRtc(session);

@@ -436,13 +436,14 @@ process.on('SIGTERM', shutdown);`}
         </p>
         <ol>
           <li>
-            <strong><code>native-iframe</code> (100% client offload, 0% backend):</strong> When the
-            URL does not block embedding and requires no server-only <code>HttpOnly</code> cookies,
-            the client mounts a direct native <code>&lt;iframe&gt;</code> and the server pauses capture.
+            <strong><code>native-iframe</code> (100% client offload, 0% backend):</strong> Opt-in via{' '}
+            <code>streamMode: &apos;client&apos;</code> (or <code>shouldOffloadStream</code>) when
+            the streaming URL allows framing and does not depend on server-side session state.
           </li>
           <li>
             <strong><code>server-webrtc</code> (direct Chromium WebRTC, 0% Node encoding):</strong>{' '}
-            When framing is blocked or server cookies are required, server Chromium streams{' '}
+            Default in <code>streamMode: &apos;auto&apos;</code> — preserves 100% of server
+            cookies, <code>localStorage</code>, and popup capture while streaming{' '}
             <code>canvas.captureStream()</code> straight to the client via WebRTC over{' '}
             <code>/__bib_ws__</code> signaling.
           </li>
