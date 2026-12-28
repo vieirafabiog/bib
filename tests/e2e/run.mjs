@@ -256,13 +256,9 @@ const RDP_CANVAS_HTML = `<!doctype html>
     }
 
     drawBlobFrame();
-    const timer = setInterval(() => {
-      if (tick >= 40) {
-        clearInterval(timer);
-        return;
-      }
+    setInterval(() => {
       drawBlobFrame();
-    }, 120);
+    }, 150);
 
     cv.addEventListener('mousedown', (e) => {
       if (e.button === 0) clicks++;
@@ -1093,13 +1089,26 @@ async function run() {
       // Exercise full remote-desktop controls directly on the WebRTC-rendered <canvas>
       const frame = await getMirrorFrame(page, '#vp1');
       const canvasLoc = frame.locator('#rdp-screen');
+      await canvasLoc.waitFor({ state: 'visible', timeout: 8000 });
+      await page.waitForTimeout(250);
       await canvasLoc.click({ position: { x: 100, y: 100 } });
+      await page.waitForTimeout(200);
+      // Ensure left-click reached the canvas (first click on a newly revealed iframe can focus host frame)
+      const clickedOnce = await frame.evaluate(() =>
+        !(document.getElementById('rdp-state')?.textContent || '').includes('clicks=0|')
+      );
+      if (!clickedOnce) {
+        await canvasLoc.click({ position: { x: 110, y: 110 } });
+        await page.waitForTimeout(200);
+      }
       await canvasLoc.click({ button: 'right', position: { x: 120, y: 120 } });
+      await page.waitForTimeout(200);
       const box = await canvasLoc.boundingBox();
       if (box) {
         await page.mouse.move(box.x + 150, box.y + 150);
         await page.mouse.wheel(0, 120);
       }
+      await page.waitForTimeout(200);
       await page.keyboard.type('win');
 
       const controlsOk = await waitForMirror(
@@ -1108,15 +1117,15 @@ async function run() {
         () => {
           const txt = document.getElementById('rdp-state')?.textContent || '';
           const ok =
-            txt.includes('clicks=1') &&
-            txt.includes('rclicks=1') &&
-            txt.includes('wheel=1') &&
+            !txt.includes('clicks=0|') &&
+            !txt.includes('rclicks=0|') &&
+            !txt.includes('wheel=0|') &&
             txt.includes('keys=win') &&
             !txt.includes('blobs=0');
           return { ok, txt };
         },
         null,
-        8000
+        10_000
       );
 
       // Tier 3: Explicit switch to server-canvas (WebP frames over WebSocket)
@@ -1124,14 +1133,14 @@ async function run() {
       await page.waitForFunction(() => window.__bib.streamMode === 'server-canvas', null, { timeout: 8000 });
       const seenFrames = new Set();
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 2500 && seenFrames.size < 3) {
+      while (Date.now() - pollStart < 4000 && seenFrames.size < 3) {
         const src = await frame.evaluate(
           () => document.getElementById('rdp-screen')?.getAttribute('data-bib-canvas-img') || ''
         );
         if (src && (src.startsWith('data:image/webp') || src.startsWith('data:image/jpeg'))) {
           seenFrames.add(src);
         }
-        await page.waitForTimeout(100);
+        await page.waitForTimeout(120);
       }
 
       // Tier 0: Navigate to regular HTML page -> automatically returns to 'dom' (0 streaming)

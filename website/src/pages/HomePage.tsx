@@ -18,7 +18,7 @@ const SNIPPETS = {
     label: 'server.mjs',
     code: `import http from 'node:http';
 import express from 'express';
-import { createBibServer } from 'bib/server';
+import { createBibServer } from 'bibi-browser/server';
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -31,7 +31,7 @@ httpServer.listen(3001);`,
   react: {
     label: 'App.tsx',
     code: `import { useRef } from 'react';
-import { BibViewport, type BibViewportHandle } from 'bib/react';
+import { BibViewport, type BibViewportHandle } from 'bibi-browser/react';
 
 export function App() {
   const ref = useRef<BibViewportHandle>(null);
@@ -49,7 +49,7 @@ export function App() {
   },
   vanilla: {
     label: 'main.ts',
-    code: `import { BibClient } from 'bib/client';
+    code: `import { BibClient } from 'bibi-browser/client';
 
 const client = new BibClient({
   endpoint: 'ws://localhost:3001/__bib_ws__',
@@ -65,7 +65,7 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const copyInstall = () => {
-    navigator.clipboard?.writeText('npm install bib playwright-core').then(() => {
+    navigator.clipboard?.writeText('npm install bibi-browser playwright-core').then(() => {
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 1600);
     });
@@ -86,7 +86,7 @@ export function HomePage({ repoUrl, onOpenDocs }: HomePageProps) {
             Read the Docs
           </button>
           <button type="button" className="install-cmd" onClick={copyInstall}>
-            <span>npm install bib playwright-core</span>
+            <span>npm install bibi-browser playwright-core</span>
             <span className="install-copy">{copiedCmd ? 'Copied' : 'Copy'}</span>
           </button>
         </div>

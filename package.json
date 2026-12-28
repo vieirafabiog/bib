@@ -1,9 +1,20 @@
 {
-  "name": "bib",
+  "name": "bibi-browser",
   "version": "0.1.0",
   "description": "Headless browser-in-browser library that streams live DOM and CSS over WebSocket instead of video.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://vieirafabiog.github.io/bib/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vieirafabiog/bib.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vieirafabiog/bib/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "keywords": [
     "browser-in-browser",
@@ -87,6 +98,7 @@
     "test:e2e": "node tests/e2e/run.mjs",
     "docs:dev": "npm --prefix website run dev",
     "docs:build": "npm --prefix website run build",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "clean": "rm -rf dist coverage"
   },
   "peerDependencies": {
