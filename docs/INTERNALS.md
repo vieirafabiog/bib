@@ -152,15 +152,18 @@ Each `LiveSession` coordinates four mechanisms:
    guarantees that rapid `input` followed by `click` or `Enter` always executes
    in exact arrival order without race conditions. Fast control messages (`ping`,
    `resize`, `set_options`, `destroy`) bypass the queue.
-5. **Network interception (`context.route`)**:
-   - Enforces `validateUrl` on document navigations.
-   - Resolves `route.request().frame()` inside `try/catch` (Playwright throws if
-     a popup/SW navigation fires before its frame attaches).
-   - Strips `x-frame-options` and `frame-ancestors` on subframe documents
-     (`reqFrame.parentFrame() !== null` across all pages in the context) so
-     nested XFO/CSP-blocked iframes load inside Chromium.
-   - When `blockServerMedia` is `true`, aborts `font`/`media` requests and
-     fulfills `image` requests with a 68-byte 1x1 transparent PNG (`TINY_PNG`).
+5. **Network interception (`context.route` + CDP `Fetch.enable`)**:
+   - `context.route` enforces `validateUrl` on document navigations, passes
+     `blob:`/`data:` URLs straight through, and when `blockServerMedia` is `true`
+     (and no live `<canvas>` stream is active), aborts `font`/`media` requests
+     and fulfills HTTP `image` requests with `TINY_PNG`.
+   - `attachCdpSubframeUnblocker()` attaches a CDP `Fetch.enable` session at
+     `requestStage: 'Response'` on every `Page`. Redirects (`3xx`) and unblocked
+     responses pass through `Fetch.continueResponse` untouched — keeping
+     subframe `301`/`302` redirects, relative URL resolution, and multiple
+     `Set-Cookie` headers 100% native — while ONLY `2xx` subframe responses
+     carrying `X-Frame-Options` or `CSP: frame-ancestors` have those framing
+     headers stripped cleanly via `Fetch.fulfillRequest`.
 6. **Adaptive live `<canvas>` streaming (`captureAndPushCanvasFrames` & `canvasInputQueue`)**:
    - Stays completely off (`0` timers, `0 B/s`) on normal HTML pages (`hasStreamCanvas === false`).
    - When a page or nested `<iframe>` renders a large `<canvas>` (e.g. Windows
@@ -230,8 +233,11 @@ the parsed incoming `<template>`:
   or `<iframe>` never moves or blurs the surviving element.
 - Protects the deep active element (`getDeepActiveElement`, traversing open
   Shadow DOM) from having its `.value` overwritten while the user is typing.
-- Hydrates `<template data-bib-shadow="open">` into `el.shadowRoot` and draws
-  `<canvas data-bib-canvas-img>` snapshots only when the data URL changes.
+- Hydrates `<template data-bib-shadow="open">` into `el.shadowRoot`, draws
+  `<canvas data-bib-canvas-img>` snapshots cleanly, and morphs already-booted
+  nested `<iframe data-bib-frame-key>` documents **in-place** (`DOMParser` +
+  `reconcileHeadStyles` + `morphChildren`) rather than rewriting `srcdoc` —
+  eliminating reload flicker and scroll resets inside nested SPA micro-frontends.
 
 ### Mirror Event Bridge (`eventBridge.ts`)
 

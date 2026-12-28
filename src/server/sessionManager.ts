@@ -559,33 +559,6 @@ export class BibSessionManager {
           }
         }
 
-        // Safely inspect frame: Playwright throws if a popup/SW navigation fires before a frame attaches
-        let reqFrame: Frame | null = null;
-        try {
-          reqFrame = r.frame();
-        } catch {
-          reqFrame = null;
-        }
-
-        // Strip framing blockers on nested subframe documents across ALL pages in this context
-        if (rType === 'document' && reqFrame && reqFrame.parentFrame() !== null) {
-          try {
-            const resp = await route.fetch();
-            const headers: Record<string, string> = { ...resp.headers() };
-            delete headers['x-frame-options'];
-            if (headers['content-security-policy']) {
-              headers['content-security-policy'] = headers['content-security-policy'].replace(
-                /frame-ancestors[^;]*(;|$)/gi,
-                ''
-              );
-            }
-            await route.fulfill({ response: resp, headers });
-            return;
-          } catch {
-            // Fall through to standard continuation if route.fetch fails
-          }
-        }
-
         const liveSess = this.sessions.get(sessionId);
         // Bypass server media blocking automatically while an active streaming `<canvas>`
         // is present so remote-desktop / VDI image tiles and video streams render cleanly;
@@ -760,8 +733,79 @@ export class BibSessionManager {
     });
   }
 
-  private async installObserverNow(page: Page): Promise<void> {
-    await page
+  /**
+   * Uses CDP `Fetch.enable` at `requestStage: 'Response'` to strip framing
+   * blockers (`X-Frame-Options` and `CSP: frame-ancestors`) ONLY on 2xx
+   * subframe document responses that actually carry them.
+   *
+   * Unlike `context.route` + `route.fetch()`, this keeps 301/302/307/308
+   * redirects, relative URL resolution, multiple `Set-Cookie` headers, and
+   * cross-origin OOPIF micro-frontends 100% native in Chromium.
+   */
+  private async attachCdpSubframeUnblocker(session: LiveSession, page: Page): Promise<void> {
+    try {
+      const cdp = await session.context.newCDPSession(page);
+      const tree = (await cdp.send('Page.getFrameTree').catch(() => null)) as {
+        frameTree?: { frame?: { id?: string } };
+      } | null;
+      const mainFrameId = tree?.frameTree?.frame?.id ?? '';
+
+      await cdp.send('Fetch.enable', {
+        patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Response' }],
+      });
+
+      cdp.on('Fetch.requestPaused', async (ev) => {
+        try {
+          const status = ev.responseStatusCode ?? 0;
+          const rawHeaders = ev.responseHeaders ?? [];
+          const isSubframe = !mainFrameId || ev.frameId !== mainFrameId;
+          const hasBlocker =
+            isSubframe &&
+            status >= 200 &&
+            status < 300 &&
+            rawHeaders.some((h) => {
+              const lower = h.name.toLowerCase();
+              return (
+                lower === 'x-frame-options' ||
+                (lower === 'content-security-policy' && /frame-ancestors/i.test(h.value))
+              );
+            });
+
+          if (!hasBlocker) {
+            await cdp.send('Fetch.continueResponse', { requestId: ev.requestId });
+            return;
+          }
+
+          const bodyRes = await cdp.send('Fetch.getResponseBody', { requestId: ev.requestId });
+          const filteredHeaders: Array<{ name: string; value: string }> = [];
+          for (const h of rawHeaders) {
+            const lower = h.name.toLowerCase();
+            if (lower === 'x-frame-options') continue;
+            if (lower === 'content-security-policy') {
+              const cleaned = h.value.replace(/frame-ancestors[^;]*(;|$)/gi, '').trim();
+              if (cleaned) filteredHeaders.push({ name: h.name, value: cleaned });
+              continue;
+            }
+            filteredHeaders.push(h);
+          }
+
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: ev.requestId,
+            responseCode: status,
+            responseHeaders: filteredHeaders,
+            body: bodyRes.base64Encoded ? bodyRes.body : Buffer.from(bodyRes.body).toString('base64'),
+          });
+        } catch {
+          await cdp.send('Fetch.continueResponse', { requestId: ev.requestId }).catch(() => {});
+        }
+      });
+    } catch {
+      // Non-Chromium or already-closed page; continue without CDP header stripping
+    }
+  }
+
+  private async installObserverNow(target: Page | Frame): Promise<void> {
+    await target
       .evaluate(() => {
         const winAny = window as unknown as {
           __bibObserverInstalled?: boolean;
@@ -801,6 +845,8 @@ export class BibSessionManager {
   }
 
   private async attachPageHooks(session: LiveSession, page: Page): Promise<void> {
+    await this.attachCdpSubframeUnblocker(session, page);
+
     try {
       await page.exposeFunction('__bibMutationPing', () => {
         if (session.destroyed || session.page !== page) return;
@@ -895,8 +941,20 @@ export class BibSessionManager {
           void this.captureSessionStorage(session);
         }
       } else {
-        // Child iframe finished navigating; stream updated nested srcdoc quickly
+        // Child iframe navigated: ensure it has a live MutationObserver and stream
+        // updates after both domcontentloaded and full load (critical for nested SPA micro-frontends).
         this.scheduleSnapshotPush(session, false, 180);
+        void fr
+          .waitForLoadState('domcontentloaded', { timeout: 5000 })
+          .then(async () => {
+            if (session.destroyed || session.page !== page || fr.isDetached()) return;
+            await this.installObserverNow(fr);
+            this.scheduleSnapshotPush(session, false, 100);
+            await fr.waitForLoadState('load', { timeout: 8000 }).catch(() => {});
+            if (session.destroyed || session.page !== page || fr.isDetached()) return;
+            this.scheduleSnapshotPush(session, false, 120);
+          })
+          .catch(() => {});
       }
     });
 

@@ -48,7 +48,7 @@ export async function serializeFrameRecursive(
   depth = 0,
   frameKey = 'f0'
 ): Promise<SerializedFrameResult> {
-  const maxDepth = config.maxIframeDepth ?? 3;
+  const maxDepth = config.maxIframeDepth ?? 4;
   frameIdMap.set(frameKey, frame);
 
   // Serialize nested child iframes first so their `srcdoc` payloads are ready
@@ -59,11 +59,20 @@ export async function serializeFrameRecursive(
     const children = frame.childFrames();
     for (let idx = 0; idx < children.length; idx++) {
       const child = children[idx];
-      if (!child) continue;
+      if (!child || child.isDetached()) continue;
+      let elHandle: Awaited<ReturnType<Frame['frameElement']>> | null = null;
       try {
         const childUrl = child.url();
-        if (!childUrl || childUrl === 'about:blank') continue;
-        const elHandle = await child.frameElement();
+        if (!childUrl) continue;
+        // Allow JS-populated `about:blank` frames (used by some micro-frontends and rich editors);
+        // skip only truly empty `about:blank` placeholders.
+        if (childUrl === 'about:blank') {
+          const hasContent = await child
+            .evaluate(() => Boolean(document.body && document.body.childNodes.length > 0))
+            .catch(() => false);
+          if (!hasContent) continue;
+        }
+        elHandle = await child.frameElement();
         const childKey = `${frameKey}_${idx}`;
         const marker = `bibframe_${childKey}`;
         await elHandle.evaluate(
@@ -75,6 +84,10 @@ export async function serializeFrameRecursive(
         childSerialized.set(marker, { html: sub.fullDocumentHtml, frameKey: childKey });
       } catch {
         // Child frame may be detached or mid-navigation; skip safely
+      } finally {
+        if (elHandle) {
+          await elHandle.dispose().catch(() => {});
+        }
       }
     }
   }
@@ -163,6 +176,7 @@ export async function serializeFrameRecursive(
       const sheets = Array.from(document.styleSheets);
       for (let i = 0; i < sheets.length; i++) {
         const sheet = sheets[i]!;
+        if (sheet.disabled) continue;
         const media = sheet.media?.mediaText || undefined;
         try {
           const rules = sheet.cssRules;
@@ -311,6 +325,13 @@ export async function serializeFrameRecursive(
         } else if (tag === 'iframe') {
           const marker = clone.getAttribute('data-bib-child-frame');
           clone.removeAttribute('src');
+          clone.removeAttribute('loading');
+          clone.removeAttribute('csp');
+          clone.removeAttribute('credentialless');
+          clone.removeAttribute('referrerpolicy');
+          // Normalize sandbox so mirrored srcdoc iframes can run our lightweight nestedBridge
+          // and resolve relative `/__bib_asset__` URLs (all untrusted site scripts are stripped).
+          clone.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
           if (marker && childMap[marker]) {
             clone.setAttribute('data-bib-frame-key', childMap[marker]!.frameKey);
             clone.setAttribute('srcdoc', childMap[marker]!.html);
@@ -435,7 +456,7 @@ export async function serializeFrameRecursive(
             if (s.kind === 'link') {
               return `<link rel="stylesheet" href="${s.content.replace(/"/g, '&quot;')}"${mediaAttr}${keyAttr} />`;
             }
-            return `<style${mediaAttr}${keyAttr}>${s.content}</style>`;
+            return `<style${mediaAttr}${keyAttr}>${s.content.replace(/<\/style/gi, '<\\/style')}</style>`;
           })
           .join('\n');
 
@@ -595,7 +616,7 @@ export async function serializeFrameRecursive(
 </script>`;
 
         fullDocumentHtml = `<!doctype html>
-<html class="${htmlClass.replace(/"/g, '&quot;')}" style="${htmlStyle.replace(/"/g, '&quot;')}">
+<html data-bib-nested="1" data-bib-url="${baseUrl.replace(/"/g, '&quot;')}" class="${htmlClass.replace(/"/g, '&quot;')}" style="${htmlStyle.replace(/"/g, '&quot;')}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />

@@ -390,6 +390,118 @@ export function morphNode(
       tagLower === 'textarea' ||
       oldEl.getAttribute('contenteditable') === 'true');
 
+  // Nested `<iframe>` updates: morph the child document in-place once booted so
+  // nested SPAs/micro-frontends never flash blank or reset scroll on every DOM change.
+  if (tagLower === 'iframe') {
+    const prevFrameKey = oldEl.getAttribute('data-bib-frame-key');
+    const nextFrameKey = newEl.getAttribute('data-bib-frame-key');
+    const nextSrcdoc = newEl.getAttribute('srcdoc');
+
+    const newAttrs = newEl.attributes;
+    for (let i = 0; i < newAttrs.length; i++) {
+      const attr = newAttrs[i];
+      if (!attr || attr.name === 'srcdoc') continue;
+      if (oldEl.getAttribute(attr.name) !== attr.value) {
+        oldEl.setAttribute(attr.name, attr.value);
+      }
+    }
+    for (const attr of Array.from(oldEl.attributes)) {
+      if (attr.name === 'srcdoc' || attr.name === 'data-bib-last-srcdoc') continue;
+      if (!newEl.hasAttribute(attr.name)) {
+        oldEl.removeAttribute(attr.name);
+      }
+    }
+
+    if (!nextSrcdoc) {
+      if (oldEl.hasAttribute('srcdoc')) oldEl.removeAttribute('srcdoc');
+      oldEl.removeAttribute('data-bib-last-srcdoc');
+      return oldEl;
+    }
+
+    if (oldEl.getAttribute('data-bib-last-srcdoc') === nextSrcdoc) {
+      return oldEl;
+    }
+
+    const oldIframe = oldEl as HTMLIFrameElement;
+    const childDoc = oldIframe.contentDocument;
+    const canMorphInPlace = Boolean(
+      childDoc &&
+        childDoc.head &&
+        childDoc.body &&
+        childDoc.documentElement?.getAttribute('data-bib-nested') === '1' &&
+        prevFrameKey &&
+        prevFrameKey === nextFrameKey &&
+        typeof DOMParser !== 'undefined'
+    );
+
+    if (canMorphInPlace && childDoc) {
+      try {
+        const parsed = new DOMParser().parseFromString(nextSrcdoc, 'text/html');
+        const parsedStyles: SerializedStyleEntry[] = [];
+        const styleNodes = parsed.head.querySelectorAll('[data-bib-sk]');
+        for (let i = 0; i < styleNodes.length; i++) {
+          const sn = styleNodes[i]!;
+          const key = sn.getAttribute('data-bib-sk') || `nested:${i}`;
+          const media = sn.getAttribute('media') || undefined;
+          if (sn.tagName === 'LINK') {
+            parsedStyles.push({ key, kind: 'link', content: sn.getAttribute('href') || '', media });
+          } else {
+            parsedStyles.push({ key, kind: 'style', content: sn.textContent || '', media });
+          }
+        }
+        reconcileHeadStyles(childDoc.head, parsedStyles);
+
+        const prevUrl = childDoc.documentElement.getAttribute('data-bib-url') || '';
+        const nextUrl = parsed.documentElement.getAttribute('data-bib-url') || '';
+        if (nextUrl && nextUrl !== prevUrl) {
+          childDoc.documentElement.setAttribute('data-bib-url', nextUrl);
+        }
+
+        const nextHtmlClass = parsed.documentElement.className || '';
+        if (childDoc.documentElement.className !== nextHtmlClass) {
+          childDoc.documentElement.className = nextHtmlClass;
+        }
+        const nextHtmlStyle = parsed.documentElement.getAttribute('style') || '';
+        if ((childDoc.documentElement.getAttribute('style') ?? '') !== nextHtmlStyle) {
+          if (nextHtmlStyle) childDoc.documentElement.setAttribute('style', nextHtmlStyle);
+          else childDoc.documentElement.removeAttribute('style');
+        }
+        const nextBodyClass = parsed.body.className || '';
+        if (childDoc.body.className !== nextBodyClass) {
+          childDoc.body.className = nextBodyClass;
+        }
+        const nextBodyStyle = parsed.body.getAttribute('style') || '';
+        if ((childDoc.body.getAttribute('style') ?? '') !== nextBodyStyle) {
+          if (nextBodyStyle) childDoc.body.setAttribute('style', nextBodyStyle);
+          else childDoc.body.removeAttribute('style');
+        }
+
+        // Remove the serialized nestedBridge <script> before morphing (it is already running in childDoc)
+        for (const sc of Array.from(parsed.body.querySelectorAll('script'))) {
+          sc.remove();
+        }
+        morphChildren(childDoc.body, parsed.body, childDoc);
+
+        if (nextUrl && prevUrl && nextUrl !== prevUrl) {
+          try {
+            oldIframe.contentWindow?.scrollTo(0, 0);
+          } catch {
+            // Ignore in non-browser environments
+          }
+        }
+
+        oldEl.setAttribute('data-bib-last-srcdoc', nextSrcdoc);
+        return oldEl;
+      } catch {
+        // Fall back to replacing srcdoc if DOMParser fails
+      }
+    }
+
+    oldEl.setAttribute('data-bib-last-srcdoc', nextSrcdoc);
+    oldEl.setAttribute('srcdoc', nextSrcdoc);
+    return oldEl;
+  }
+
   // Patch attributes without touching unchanged ones
   const newAttrs = newEl.attributes;
   for (let i = 0; i < newAttrs.length; i++) {
@@ -401,7 +513,7 @@ export function morphNode(
     }
   }
   for (const attr of Array.from(oldEl.attributes)) {
-    if (attr.name === 'data-bib-canvas-drawn') continue;
+    if (attr.name === 'data-bib-canvas-drawn' || attr.name === 'data-bib-last-srcdoc') continue;
     if (!newEl.hasAttribute(attr.name)) {
       oldEl.removeAttribute(attr.name);
     }

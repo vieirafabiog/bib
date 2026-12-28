@@ -302,17 +302,21 @@ const NESTED_CHILD_HTML = `<!doctype html>
 <head><title>Nested Child</title></head>
 <body>
   <h2>Nested XFO Child</h2>
+  <div id="nested-loc">loading</div>
   <button id="nested-btn">Click Nested</button>
   <span id="nested-count">0</span>
-  <script>
-    let n = 0;
-    document.getElementById('nested-btn').addEventListener('click', () => {
-      n++;
-      document.getElementById('nested-count').textContent = String(n);
-    });
-  </script>
+  <script src="nested-app.js"></script>
 </body>
 </html>`;
+
+const NESTED_CHILD_JS = `
+document.getElementById('nested-loc').textContent = 'PATH:' + location.pathname;
+let n = 0;
+document.getElementById('nested-btn').addEventListener('click', () => {
+  n++;
+  document.getElementById('nested-count').textContent = String(n);
+});
+`;
 
 const STORAGE_HTML = `<!doctype html>
 <html>
@@ -467,10 +471,23 @@ async function run() {
       return;
     }
     if (pathname === '/target/nested-child') {
+      // Simulate real-world enterprise micro-frontend 302 redirect + multiple Set-Cookie headers
+      res.statusCode = 302;
+      res.setHeader('Location', '/target/nested-v2/index.html');
+      res.setHeader('Set-Cookie', ['nf_a=1; Path=/', 'nf_b=2; Path=/']);
+      res.end();
+      return;
+    }
+    if (pathname === '/target/nested-v2/index.html') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Frame-Options', 'DENY');
       res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
       res.end(NESTED_CHILD_HTML);
+      return;
+    }
+    if (pathname === '/target/nested-v2/nested-app.js') {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.end(NESTED_CHILD_JS);
       return;
     }
     if (pathname === '/target/storage') {
@@ -705,7 +722,7 @@ async function run() {
     }
 
     // =========================================================================
-    // Scenario 4: Nested Interactive Iframes (XFO DENY inside XFO DENY)
+    // Scenario 4: Nested Interactive Iframes (302 Redirect + Relative JS + XFO DENY + In-Place Morph)
     // =========================================================================
     {
       await page.evaluate((u) => window.__bib.navigate(u), `${origin}/target/nested-host`);
@@ -713,31 +730,39 @@ async function run() {
         page,
         '#vp1',
         () => {
-          const srcdoc = document.getElementById('child-xfo')?.getAttribute('srcdoc') || '';
-          return { ok: srcdoc.includes('Nested XFO Child') };
+          const ifr = document.getElementById('child-xfo');
+          const cdoc = ifr && ifr.contentDocument;
+          const locTxt = cdoc?.getElementById('nested-loc')?.textContent || '';
+          return { ok: locTxt === 'PATH:/target/nested-v2/index.html', locTxt };
         },
         null,
         10_000
       );
 
       const frame = await getMirrorFrame(page, '#vp1');
+      // Capture live nested contentDocument reference to verify in-place morph (zero iframe reload!)
+      await frame.evaluate(() => {
+        window.__nestedDocRef = document.getElementById('child-xfo')?.contentDocument || null;
+      });
       await frame.frameLocator('#child-xfo').locator('#nested-btn').click();
       const clickedOk = await waitForMirror(
         page,
         '#vp1',
         () => {
-          const srcdoc = document.getElementById('child-xfo')?.getAttribute('srcdoc') || '';
-          return { ok: srcdoc.includes('>1<') };
+          const ifr = document.getElementById('child-xfo');
+          const cdoc = ifr && ifr.contentDocument;
+          const count = cdoc?.getElementById('nested-count')?.textContent || '';
+          return { ok: count === '1', sameDoc: Boolean(cdoc && cdoc === window.__nestedDocRef), count };
         },
         null,
         10_000
       );
 
-      const passed = childLoaded.ok && clickedOk.ok;
+      const passed = childLoaded.ok && clickedOk.ok && clickedOk.sameDoc;
       record(
-        'Scenario 4: Nested Interactive XFO-Blocked Iframe',
+        'Scenario 4: Nested Interactive XFO-Blocked Redirected Iframe (In-Place Morph)',
         passed,
-        `loaded=${childLoaded.ok}, innerClick=${clickedOk.ok}`
+        `loaded=${childLoaded.ok}(${childLoaded.locTxt || ''}), innerClick=${clickedOk.ok}, zeroReload=${clickedOk.sameDoc}`
       );
     }
 
