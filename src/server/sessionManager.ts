@@ -1243,11 +1243,42 @@ export class BibSessionManager {
           };
 
           for (const track of stream.getTracks()) {
-            pc.addTrack(track, stream);
+            // Hint Chromium's WebRTC encoder that this is crisp desktop/UI text,
+            // preventing resolution downscaling and blurry text during ramp-up.
+            if (track.kind === 'video' && 'contentHint' in track) {
+              try {
+                (track as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
+              } catch {}
+            }
+            const sender = pc.addTrack(track, stream);
+            if (track.kind === 'video' && typeof sender.getParameters === 'function') {
+              try {
+                const params = sender.getParameters() as RTCRtpSendParameters & {
+                  degradationPreference?: string;
+                };
+                params.degradationPreference = 'maintain-resolution';
+                if (!params.encodings || params.encodings.length === 0) {
+                  params.encodings = [{}];
+                }
+                params.encodings[0]!.maxBitrate = 4_500_000;
+                params.encodings[0]!.maxFramerate = targetFps;
+                await sender.setParameters(params).catch(() => {});
+              } catch {}
+            }
           }
           const desc = await pc.createOffer();
-          await pc.setLocalDescription(desc);
-          return desc.sdp || null;
+          // Raise initial WebRTC start bitrate so frame 1 is native resolution (no 300kbps slow-start blur)
+          let sdp = desc.sdp || '';
+          if (sdp) {
+            sdp = sdp.replace(/(a=fmtp:\d+ .*)\r?\n/g, (line, body: string) => {
+              if (body.includes('x-google-start-bitrate')) return line;
+              return `${body};x-google-start-bitrate=2500;x-google-min-bitrate=1000;x-google-max-bitrate=5000\r\n`;
+            });
+          }
+          await pc.setLocalDescription({ type: desc.type, sdp }).catch(async () => {
+            await pc.setLocalDescription(desc);
+          });
+          return pc.localDescription?.sdp || desc.sdp || null;
         },
         { id: streamId, bibId: target.bibId, targetFps: fps, servers: iceServers }
       );

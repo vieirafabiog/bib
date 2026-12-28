@@ -806,10 +806,14 @@ export class BibClient {
           if (doc && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
             const cv = findCanvasByFrameAndId(doc, peerState.frameKey, peerState.bibId);
             if (cv) {
-              if (cv.width !== video.videoWidth) cv.width = video.videoWidth;
-              if (cv.height !== video.videoHeight) cv.height = video.videoHeight;
+              // Only grow the mirror canvas to match native video dimensions — never shrink
+              // it down if WebRTC briefly starts at a lower resolution during ramp-up.
+              if (video.videoWidth > cv.width) cv.width = video.videoWidth;
+              if (video.videoHeight > cv.height) cv.height = video.videoHeight;
               const ctx = cv.getContext('2d');
               if (ctx) {
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
                 ctx.drawImage(video, 0, 0, cv.width, cv.height);
                 cv.setAttribute('data-bib-rtc-active', '1');
               }
