@@ -1,6 +1,6 @@
 # bib
 
-[![npm version](https://img.shields.io/npm/v/bibi-browser.svg)](https://www.npmjs.com/package/bibi-browser)
+[![npm version](https://img.shields.io/npm/v/bib-browser.svg)](https://www.npmjs.com/package/bib-browser)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18.18-brightgreen.svg)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6.svg)](https://www.typescriptlang.org)
@@ -134,7 +134,7 @@ flowchart LR
 Backend + React frontend in the same workspace:
 
 ```bash
-npm install bibi-browser playwright-core react react-dom
+npm install bib-browser playwright-core react react-dom
 npx playwright install chromium
 ```
 
@@ -142,14 +142,14 @@ Or install only what each side needs:
 
 ```bash
 # Backend service
-npm install bibi-browser playwright-core
+npm install bib-browser playwright-core
 npx playwright install chromium
 
 # Frontend-only React app
-npm install bibi-browser react react-dom
+npm install bib-browser react react-dom
 
 # Frontend-only vanilla JS/TS app
-npm install bibi-browser
+npm install bib-browser
 ```
 
 > If Google Chrome or Chromium is already installed on your server (for example `/usr/bin/google-chrome` on Linux), `bib/server` automatically falls back to it if Playwright's bundled Chromium is not present. You can also pass an explicit `executablePath` to `createBibServer()`.
@@ -163,7 +163,7 @@ npm install bibi-browser
 ```ts
 import http from 'node:http';
 import express from 'express';
-import { createBibServer } from 'bibi-browser/server';
+import { createBibServer } from 'bib-browser/server';
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -200,7 +200,7 @@ httpServer.on('upgrade', (req, socket) => {
 
 ```tsx
 import { useRef, useState } from 'react';
-import { BibViewport, type BibViewportHandle } from 'bibi-browser/react';
+import { BibViewport, type BibViewportHandle } from 'bib-browser/react';
 
 export function BrowserBox() {
   const ref = useRef<BibViewportHandle>(null);
@@ -243,7 +243,7 @@ export function BrowserBox() {
 If you want full reactive state (`status`, `title`, `url`, `stats`, `canGoBack`, `canGoForward`, `sessionId`) without managing separate `useState` hooks, use `useBib()`:
 
 ```tsx
-import { useBib } from 'bibi-browser/react';
+import { useBib } from 'bib-browser/react';
 
 export function EmbeddedPortal() {
   const bib = useBib({
@@ -269,7 +269,7 @@ export function EmbeddedPortal() {
 `BibClient` has zero framework dependencies and works with plain HTML, Vue, Svelte, or Angular:
 
 ```ts
-import { BibClient } from 'bibi-browser/client';
+import { BibClient } from 'bib-browser/client';
 
 const client = new BibClient({
   endpoint: '/__bib_ws__',
@@ -304,8 +304,8 @@ A common requirement for corporate intranets and multi-tenant workspaces is lett
 Keep sensitive `HttpOnly` cookies on your backend by exporting via `bib.exportSessionContext(sessionId)` and hydrating new sessions via `resolveInitialContext`:
 
 ```ts
-import { createBibServer } from 'bibi-browser/server';
-import { parseContext, serializeContext } from 'bibi-browser/protocol';
+import { createBibServer } from 'bib-browser/server';
+import { parseContext, serializeContext } from 'bib-browser/protocol';
 
 const bib = createBibServer({
   async resolveInitialContext(req) {

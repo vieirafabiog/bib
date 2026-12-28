@@ -1,5 +1,5 @@
 {
-  "name": "bibi-browser",
+  "name": "bib-browser",
   "version": "0.1.0",
   "description": "Headless browser-in-browser library that streams live DOM and CSS over WebSocket instead of video.",
   "type": "module",

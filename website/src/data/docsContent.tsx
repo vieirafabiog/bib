@@ -102,11 +102,11 @@ export const DOC_PAGES: DocPageItem[] = [
         <CodeBlock
           label="bash"
           code={`# Full-stack project (Node.js server + React frontend)
-npm install bibi-browser playwright-core react react-dom
+npm install bib-browser playwright-core react react-dom
 npx playwright install chromium
 
 # Frontend-only vanilla JS project (no peer dependencies)
-npm install bibi-browser`}
+npm install bib-browser`}
         />
 
         <h2>1. Attach to your Node.js server</h2>
@@ -119,7 +119,7 @@ npm install bibi-browser`}
           label="server.mjs"
           code={`import http from 'node:http';
 import express from 'express';
-import { createBibServer } from 'bibi-browser/server';
+import { createBibServer } from 'bib-browser/server';
 
 const app = express();
 const httpServer = http.createServer(app);
@@ -139,7 +139,7 @@ httpServer.listen(3001, () => {
         </p>
         <CodeBlock
           label="App.tsx"
-          code={`import { BibViewport } from 'bibi-browser/react';
+          code={`import { BibViewport } from 'bib-browser/react';
 
 export function App() {
   return (
@@ -188,7 +188,7 @@ export function App() {
         <CodeBlock
           label="BrowserShell.tsx"
           code={`import { useRef, useState } from 'react';
-import { BibViewport, type BibViewportHandle } from 'bibi-browser/react';
+import { BibViewport, type BibViewportHandle } from 'bib-browser/react';
 
 export function BrowserShell() {
   const ref = useRef<BibViewportHandle>(null);
@@ -243,7 +243,7 @@ export function BrowserShell() {
         </p>
         <CodeBlock
           label="PortalView.tsx"
-          code={`import { useBib } from 'bibi-browser/react';
+          code={`import { useBib } from 'bib-browser/react';
 
 export function PortalView() {
   const bib = useBib({
@@ -289,7 +289,7 @@ export function PortalView() {
         </p>
         <CodeBlock
           label="app.ts"
-          code={`import { BibClient } from 'bibi-browser/client';
+          code={`import { BibClient } from 'bib-browser/client';
 
 const client = new BibClient({
   endpoint: '/__bib_ws__',
@@ -397,7 +397,7 @@ client.destroy();`}
         <CodeBlock
           label="server.ts"
           code={`import http from 'node:http';
-import { createBibServer } from 'bibi-browser/server';
+import { createBibServer } from 'bib-browser/server';
 
 const httpServer = http.createServer(yourApp);
 const bib = createBibServer({
@@ -502,8 +502,8 @@ process.on('SIGTERM', shutdown);`}
         </p>
         <CodeBlock
           label="context-store.ts"
-          code={`import { createBibServer } from 'bibi-browser/server';
-import { parseContext, serializeContext } from 'bibi-browser/protocol';
+          code={`import { createBibServer } from 'bib-browser/server';
+import { parseContext, serializeContext } from 'bib-browser/protocol';
 
 const bib = createBibServer({
   async resolveInitialContext(req) {
