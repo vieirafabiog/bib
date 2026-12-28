@@ -45,6 +45,52 @@ export interface BibPopupEvent {
 }
 
 /**
+ * Preferred streaming offload strategy when a remote page renders an active
+ * large `<canvas>` (such as HTML5 Windows RDP / VNC / Guacamole / WebGL streams).
+ *
+ * - `'auto'` (default): Tries `native-iframe` (100% client offload, 0% server CPU)
+ *   when the URL allows embedding and does not require server-only `HttpOnly`
+ *   cookies -> falls back to `server-webrtc` (direct Chromium WebRTC video) ->
+ *   falls back to `server-canvas` (WebP/GPU frames over WebSocket).
+ * - `'client'`: Same cascade prioritizing direct `native-iframe` offload.
+ * - `'server'`: Skips `native-iframe`, tries `server-webrtc` then `server-canvas`.
+ * - `'server-webrtc'`: Prefers direct Chromium WebRTC (falls back to `server-canvas` if ICE/capture fails).
+ * - `'server-canvas'`: Forces WebP/GPU frames over WebSocket (100% TCP).
+ * - `'off'`: Disables live canvas streaming (DOM snapshots only).
+ */
+export type BibStreamModePreference =
+  | 'auto'
+  | 'client'
+  | 'server'
+  | 'server-webrtc'
+  | 'server-canvas'
+  | 'off';
+
+/**
+ * Currently active rendering/streaming tier for the viewport.
+ */
+export type BibActiveStreamMode = 'dom' | 'native-iframe' | 'server-webrtc' | 'server-canvas';
+
+/**
+ * Notification emitted whenever the session switches between DOM mode and a
+ * live streaming tier (`native-iframe`, `server-webrtc`, or `server-canvas`).
+ */
+export interface BibStreamModeEvent {
+  mode: BibActiveStreamMode;
+  url?: string;
+  reason?: string;
+}
+
+/**
+ * Minimal WebRTC ICE server descriptor (compatible with `RTCIceServer`).
+ */
+export interface BibIceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+/**
  * A single active stylesheet extracted from the server page's CSSOM.
  *
  * Sending stylesheets as a keyed list (rather than a single concatenated `<head>`
@@ -135,6 +181,29 @@ export type ServerToClientMessage =
       dataUrl: string;
       width: number;
       height: number;
+    }
+  | {
+      type: 'stream_mode';
+      mode: BibActiveStreamMode;
+      url?: string;
+      reason?: string;
+    }
+  | {
+      type: 'rtc_offer';
+      streamId: string;
+      frameKey: string;
+      bibId: string;
+      sdp: string;
+      iceServers?: BibIceServer[];
+    }
+  | {
+      type: 'rtc_ice';
+      streamId: string;
+      candidate: Record<string, unknown>;
+    }
+  | {
+      type: 'rtc_close';
+      streamId: string;
     }
   | {
       type: 'context_exported';
@@ -258,8 +327,25 @@ export type ClientToServerMessage =
       type: 'set_options';
       blockServerMedia?: boolean;
       popupPolicy?: BibPopupPolicy;
+      streamMode?: BibStreamModePreference;
       canvasStreamFps?: number;
       canvasQuality?: number;
+    }
+  | {
+      type: 'rtc_answer';
+      streamId: string;
+      sdp: string;
+    }
+  | {
+      type: 'rtc_ice';
+      streamId: string;
+      candidate: Record<string, unknown>;
+    }
+  | {
+      type: 'stream_fallback';
+      streamId?: string;
+      fromMode: BibActiveStreamMode;
+      reason: string;
     }
   | { type: 'ping'; ts: number }
   | { type: 'destroy' };
@@ -269,6 +355,10 @@ const SERVER_MESSAGE_TYPES = new Set<string>([
   'navigating',
   'snapshot',
   'canvas_frame',
+  'stream_mode',
+  'rtc_offer',
+  'rtc_ice',
+  'rtc_close',
   'context_exported',
   'context_imported',
   'pong',
@@ -297,6 +387,9 @@ const CLIENT_MESSAGE_TYPES = new Set<string>([
   'export_context',
   'import_context',
   'set_options',
+  'rtc_answer',
+  'rtc_ice',
+  'stream_fallback',
   'ping',
   'destroy',
 ]);

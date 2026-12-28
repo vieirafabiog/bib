@@ -10,6 +10,7 @@ export {
   type BibImportContextOptions,
 } from './client.js';
 export {
+  findCanvasByFrameAndId,
   hydrateNewSubtree,
   morphChildren,
   morphNode,

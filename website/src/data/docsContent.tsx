@@ -359,6 +359,11 @@ client.destroy();`}
                 <td>A new tab or popup redirect was captured or blocked</td>
               </tr>
               <tr>
+                <td><code>stream_mode</code></td>
+                <td><code>{'{ mode, url?, reason? }'}</code></td>
+                <td>Active tier switched between <code>dom</code>, <code>native-iframe</code>, <code>server-webrtc</code>, and <code>server-canvas</code></td>
+              </tr>
+              <tr>
                 <td><code>download</code></td>
                 <td><code>{'{ filename, url }'}</code></td>
                 <td>The remote page triggered a file download</td>
@@ -424,14 +429,36 @@ process.on('SIGTERM', shutdown);`}
           fonts through <code>/__bib_asset__</code>.
         </p>
         <p>
-          Regular HTML pages stream zero video. If a site legitimately streams a live remote desktop
-          or video inside a large <code>&lt;canvas&gt;</code> (such as HTML5 Windows RDP, Guacamole,
-          or noVNC), <code>bib</code> automatically activates an adaptive WebP{' '}
-          <code>canvas_frame</code> channel (default <code>canvasStreamFps: 12</code>,{' '}
-          <code>canvasQuality: 0.75</code>) with full mouse, right-click, wheel, and keyboard
-          forwarding — and drops back to <code>0 B/s</code> whenever the canvas is idle or the user
-          navigates back to a normal page. Set <code>canvasStreamFps: 0</code> to disable live
-          canvas streaming.
+          Regular HTML pages stream zero video (<code>dom</code> mode, <code>0 B/s</code> idle).
+          When a site legitimately renders a live remote desktop or video stream inside a large{' '}
+          <code>&lt;canvas&gt;</code> (such as HTML5 Windows RDP, Guacamole, or noVNC),{' '}
+          <code>bib</code> runs an automatic 4-tier cascade (<code>streamMode: &apos;auto&apos;</code>):
+        </p>
+        <ol>
+          <li>
+            <strong><code>native-iframe</code> (100% client offload, 0% backend):</strong> When the
+            URL does not block embedding and requires no server-only <code>HttpOnly</code> cookies,
+            the client mounts a direct native <code>&lt;iframe&gt;</code> and the server pauses capture.
+          </li>
+          <li>
+            <strong><code>server-webrtc</code> (direct Chromium WebRTC, 0% Node encoding):</strong>{' '}
+            When framing is blocked or server cookies are required, server Chromium streams{' '}
+            <code>canvas.captureStream()</code> straight to the client via WebRTC over{' '}
+            <code>/__bib_ws__</code> signaling.
+          </li>
+          <li>
+            <strong><code>server-canvas</code> (WebP/GPU over WebSocket fallback):</strong> If a
+            corporate firewall blocks WebRTC UDP or the canvas uses <code>OffscreenCanvas</code>,
+            <code>bib</code> falls back automatically to compact WebP/GPU frames (<code>0 B/s</code>{' '}
+            when pixels are static).
+          </li>
+        </ol>
+        <p>
+          Override globally or per viewport with <code>streamMode</code> (<code>&apos;auto&apos;</code>,{' '}
+          <code>&apos;client&apos;</code>, <code>&apos;server&apos;</code>,{' '}
+          <code>&apos;server-webrtc&apos;</code>, <code>&apos;server-canvas&apos;</code>, or{' '}
+          <code>&apos;off&apos;</code>) and optional <code>shouldOffloadStream</code> /{' '}
+          <code>streamIceServers</code> on the server.
         </p>
 
         <h2>Deploying behind a reverse proxy</h2>
@@ -719,6 +746,9 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>assetPath</code></td><td><code>&apos;/__bib_asset__&apos;</code></td><td>Authenticated asset streaming path</td></tr>
               <tr><td><code>executablePath</code></td><td>auto</td><td>Custom Chrome/Chromium binary path</td></tr>
               <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG for HTTP images on server (auto-paused on active canvas streams)</td></tr>
+              <tr><td><code>streamMode</code></td><td><code>&apos;auto&apos;</code></td><td>4-tier offload strategy (<code>native-iframe</code> &rarr; <code>server-webrtc</code> &rarr; <code>server-canvas</code>)</td></tr>
+              <tr><td><code>streamIceServers</code></td><td><code>[]</code></td><td>Optional STUN/TURN ICE servers for <code>server-webrtc</code></td></tr>
+              <tr><td><code>shouldOffloadStream</code></td><td>—</td><td>Optional per-URL hook to override <code>streamMode</code></td></tr>
               <tr><td><code>canvasStreamFps</code></td><td><code>12</code></td><td>Target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
               <tr><td><code>canvasQuality</code></td><td><code>0.75</code></td><td>WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>popupPolicy</code></td><td><code>&apos;same-page&apos;</code></td><td>How new-tab redirects (<code>target=&quot;_blank&quot;</code>, <code>window.open</code>) are handled</td></tr>
@@ -749,6 +779,7 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>initialUrl</code></td><td>—</td><td>URL opened automatically on first connect</td></tr>
               <tr><td><code>initialContext</code></td><td>—</td><td>Saved context imported on first fresh connect</td></tr>
               <tr><td><code>popupPolicy</code></td><td>server default</td><td>Override popup policy (<code>&apos;same-page&apos;</code>, <code>&apos;notify-only&apos;</code>, <code>&apos;block&apos;</code>)</td></tr>
+              <tr><td><code>streamMode</code></td><td>server default</td><td>Override offload strategy (<code>&apos;auto&apos;</code>, <code>&apos;client&apos;</code>, <code>&apos;server&apos;</code>, <code>&apos;server-webrtc&apos;</code>, <code>&apos;server-canvas&apos;</code>, <code>&apos;off&apos;</code>)</td></tr>
               <tr><td><code>canvasStreamFps</code></td><td>server default</td><td>Override target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
               <tr><td><code>canvasQuality</code></td><td>server default</td><td>Override WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>

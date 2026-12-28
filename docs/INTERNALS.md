@@ -164,15 +164,30 @@ Each `LiveSession` coordinates four mechanisms:
      `Set-Cookie` headers 100% native — while ONLY `2xx` subframe responses
      carrying `X-Frame-Options` or `CSP: frame-ancestors` have those framing
      headers stripped cleanly via `Fetch.fulfillRequest`.
-6. **Adaptive live `<canvas>` streaming (`captureAndPushCanvasFrames` & `canvasInputQueue`)**:
-   - Stays completely off (`0` timers, `0 B/s`) on normal HTML pages (`hasStreamCanvas === false`).
+6. **4-tier adaptive `<canvas>` streaming offload (`syncCanvasStreamState`, `startServerWebRtc`, `captureAndPushCanvasFrames`, `canvasInputQueue`)**:
+   - Stays completely off (`'dom'`, `0` timers, `0 B/s`) on normal HTML pages (`hasStreamCanvas === false`).
    - When a page or nested `<iframe>` renders a large `<canvas>` (e.g. Windows
-     HTML5 RDP / Guacamole / noVNC), `syncCanvasStreamState()` starts a
-     non-overlapping loop at `canvasStreamFps` (default 12 FPS, backing off to
-     350ms when idle), encoding changed canvases as WebP (or falling back to
-     Playwright `locator.screenshot()` for `OffscreenCanvas` Web Workers /
-     tainted canvases) and sending compact `{ type: 'canvas_frame', frameKey,
-     bibId, dataUrl, width, height }` messages only when the MD5 hash changes.
+     HTML5 RDP / Guacamole / noVNC), `syncCanvasStreamState()` runs the cascade
+     based on `streamMode` (default `'auto'`) and optional `shouldOffloadStream`:
+     1. **`native-iframe` (100% client offload)**: chosen when CDP response
+        inspection confirmed no `X-Frame-Options` / restrictive `frame-ancestors`
+        on the top-level document and the origin has no server-only `HttpOnly`
+        cookies. Client mounts a direct `<iframe src="<url>">` and server pauses
+        capture (`0%` CPU, `0 B/s`). Mixed-content or load errors trigger
+        `stream_fallback` automatically.
+     2. **`server-webrtc` (direct Chromium WebRTC)**: establishes an
+        `RTCPeerConnection` from the server frame's `canvas.captureStream()` to
+        the client over `/__bib_ws__` (`rtc_offer` / `rtc_answer` / `rtc_ice`).
+        Client draws incoming frames onto the mirrored `<canvas>` via
+        `requestAnimationFrame` + `ctx.drawImage(video, ...)` so normalized
+        pointer/wheel/keyboard input continues seamlessly. A 3s ICE watchdog (or
+        `captureStream()` failure on `OffscreenCanvas`) triggers automatic
+        `stream_fallback` to `server-canvas`.
+     3. **`server-canvas` (universal TCP/WebSocket fallback)**: non-overlapping
+        loop at `canvasStreamFps` (default 12 FPS, backing off to 350ms when
+        idle), encoding changed canvases as WebP (or Playwright
+        `locator.screenshot()` fallback) and sending `{ type: 'canvas_frame' }`
+        only when the MD5 hash changes (`0 B/s` when static).
    - `context.addInitScript()` wraps `HTMLCanvasElement.prototype.getContext` to
      enable `preserveDrawingBuffer: true` for WebGL contexts, and `context.route`
      always passes `blob:`/`data:` URLs through untouched.

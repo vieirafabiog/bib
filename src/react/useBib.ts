@@ -6,11 +6,14 @@ import {
   type BibImportContextOptions,
 } from '../client/index.js';
 import type {
+  BibActiveStreamMode,
   BibConnectionStatus,
   BibDownloadEvent,
   BibLogLevel,
   BibPopupEvent,
   BibPopupPolicy,
+  BibStreamModeEvent,
+  BibStreamModePreference,
   BibStreamStats,
   PortableUserContext,
 } from '../protocol/index.js';
@@ -23,6 +26,7 @@ export interface UseBibOptions extends BibClientOptions {
   onHistoryChange?: (canGoBack: boolean, canGoForward: boolean) => void;
   onStats?: (stats: BibStreamStats) => void;
   onPopup?: (popup: BibPopupEvent) => void;
+  onStreamModeChange?: (event: BibStreamModeEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
@@ -38,6 +42,7 @@ export interface UseBibResult {
   title: string;
   canGoBack: boolean;
   canGoForward: boolean;
+  activeStreamMode: BibActiveStreamMode;
   resumedCount: number;
   stats: BibStreamStats;
   error: BibClientEventMap['error'] | null;
@@ -49,6 +54,7 @@ export interface UseBibResult {
   setOptions: (options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
+    streamMode?: BibStreamModePreference;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }) => void;
@@ -81,6 +87,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
   const [title, setTitle] = useState<string>('');
   const [canGoBack, setCanGoBack] = useState<boolean>(false);
   const [canGoForward, setCanGoForward] = useState<boolean>(false);
+  const [activeStreamMode, setActiveStreamMode] = useState<BibActiveStreamMode>('dom');
   const [resumedCount, setResumedCount] = useState<number>(0);
   const [stats, setStats] = useState<BibStreamStats>(INITIAL_STATS);
   const [error, setError] = useState<BibClientEventMap['error'] | null>(null);
@@ -100,6 +107,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     sessionId: options.sessionId,
     blockServerMedia: options.blockServerMedia,
     popupPolicy: options.popupPolicy,
+    streamMode: options.streamMode,
     canvasStreamFps: options.canvasStreamFps,
     canvasQuality: options.canvasQuality,
     autoReconnect: options.autoReconnect,
@@ -152,6 +160,11 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
 
     client.on('popup', (ev) => {
       callbacksRef.current.onPopup?.(ev);
+    });
+
+    client.on('stream_mode', (ev) => {
+      setActiveStreamMode(ev.mode);
+      callbacksRef.current.onStreamModeChange?.(ev);
     });
 
     client.on('download', (dl) => {
@@ -228,6 +241,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     title,
     canGoBack,
     canGoForward,
+    activeStreamMode,
     resumedCount,
     stats,
     error,

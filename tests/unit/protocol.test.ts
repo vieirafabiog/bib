@@ -114,11 +114,19 @@ describe('bib/protocol — Wire message guards', () => {
         height: 600,
       })
     ).toBe(true);
+    expect(isServerMessage({ type: 'stream_mode', mode: 'native-iframe', url: 'https://vdi.example.com' })).toBe(true);
+    expect(isServerMessage({ type: 'rtc_offer', streamId: 'r1', frameKey: 'f0', bibId: 'f0_4', sdp: 'v=0' })).toBe(
+      true
+    );
     expect(isServerMessage({ type: 'unknown_event' })).toBe(false);
     expect(isServerMessage(null)).toBe(false);
 
     expect(isClientMessage({ type: 'navigate', url: 'https://example.com' })).toBe(true);
-    expect(isClientMessage({ type: 'set_options', popupPolicy: 'notify-only', canvasStreamFps: 15 })).toBe(true);
+    expect(
+      isClientMessage({ type: 'set_options', popupPolicy: 'notify-only', streamMode: 'auto', canvasStreamFps: 15 })
+    ).toBe(true);
+    expect(isClientMessage({ type: 'rtc_answer', streamId: 'r1', sdp: 'v=0' })).toBe(true);
+    expect(isClientMessage({ type: 'stream_fallback', fromMode: 'server-webrtc', reason: 'ice-timeout' })).toBe(true);
     expect(isClientMessage({ type: 'pointer', action: 'down', bibId: 'f0_4', relX: 0.5, relY: 0.5 })).toBe(true);
     expect(isClientMessage({ type: 'wheel', bibId: 'f0_4', deltaX: 0, deltaY: 120 })).toBe(true);
     expect(isClientMessage({ type: 'keyup', bibId: 'f0_4', key: 'a' })).toBe(true);

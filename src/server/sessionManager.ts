@@ -6,7 +6,10 @@ import {
   BIB_PROTOCOL_VERSION,
   isClientMessage,
   isValidPortableContext,
+  type BibActiveStreamMode,
+  type BibIceServer,
   type BibPopupPolicy,
+  type BibStreamModePreference,
   type ClientToServerMessage,
   type PortableUserContext,
   type ServerToClientMessage,
@@ -53,9 +56,16 @@ interface LiveSession {
   sessionStorageByOrigin: Record<string, Record<string, string>>;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
+  streamMode: BibStreamModePreference;
+  activeStreamMode: BibActiveStreamMode;
   canvasStreamFps: number;
   canvasQuality: number;
   activeCanvasStreaming: boolean;
+  mainDocEmbedBlocked: boolean;
+  failedOffloadUrl: string;
+  failedWebRtcKey: string;
+  activeRtc: { streamId: string; frameKey: string; bibId: string; frame: Frame } | null;
+  lastPrimaryCanvas?: { frameKey: string; bibId: string; width: number; height: number };
   canvasStreamTimer: NodeJS.Timeout | null;
   canvasStreamInFlight: boolean;
   lastCanvasChangeAt: number;
@@ -72,6 +82,8 @@ export interface ResolvedServerConfig {
   userAgent: string;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
+  streamMode: BibStreamModePreference;
+  streamIceServers: BibIceServer[];
   canvasStreamFps: number;
   canvasQuality: number;
   disconnectGraceMs: number;
@@ -83,6 +95,7 @@ export interface ResolvedServerConfig {
   validateUrl?: BibServerOptions['validateUrl'];
   resolveInitialContext?: BibServerOptions['resolveInitialContext'];
   onPopup?: BibServerOptions['onPopup'];
+  shouldOffloadStream?: BibServerOptions['shouldOffloadStream'];
   onSessionEvent?: BibServerOptions['onSessionEvent'];
 }
 
@@ -289,13 +302,16 @@ export class BibSessionManager {
       if (!session || session.destroyed) return;
       session.lastActivityAt = Date.now();
 
-      // Control messages bypass the FIFO action queue so heartbeats and
-      // clean teardown remain responsive even during heavy page navigations.
+      // Control messages bypass the FIFO action queue so heartbeats, WebRTC
+      // signaling, and clean teardown remain responsive during navigations.
       if (
         msg.type === 'ping' ||
         msg.type === 'destroy' ||
         msg.type === 'set_options' ||
-        msg.type === 'resize'
+        msg.type === 'resize' ||
+        msg.type === 'rtc_answer' ||
+        msg.type === 'rtc_ice' ||
+        msg.type === 'stream_fallback'
       ) {
         void this.handleClientMessage(session, req, msg);
         return;
@@ -430,9 +446,15 @@ export class BibSessionManager {
         sessionStorageByOrigin: initialContext ? { ...initialContext.sessionStorageByOrigin } : {},
         blockServerMedia: this.config.blockServerMedia,
         popupPolicy: this.config.popupPolicy,
+        streamMode: this.config.streamMode,
+        activeStreamMode: 'dom',
         canvasStreamFps: this.config.canvasStreamFps,
         canvasQuality: this.config.canvasQuality,
         activeCanvasStreaming: false,
+        mainDocEmbedBlocked: false,
+        failedOffloadUrl: '',
+        failedWebRtcKey: '',
+        activeRtc: null,
         canvasStreamTimer: null,
         canvasStreamInFlight: false,
         lastCanvasChangeAt: 0,
@@ -671,7 +693,10 @@ export class BibSessionManager {
 
         session.page = popup;
         session.lastSnapshotHash = '';
-        this.syncCanvasStreamState(session, false);
+        session.mainDocEmbedBlocked = false;
+        session.failedOffloadUrl = '';
+        session.failedWebRtcKey = '';
+        void this.syncCanvasStreamState(session, false, undefined, '');
 
         await popup.setViewportSize(session.viewport).catch(() => {});
         await this.attachPageHooks(session, popup);
@@ -758,20 +783,27 @@ export class BibSessionManager {
         try {
           const status = ev.responseStatusCode ?? 0;
           const rawHeaders = ev.responseHeaders ?? [];
-          const isSubframe = !mainFrameId || ev.frameId !== mainFrameId;
-          const hasBlocker =
-            isSubframe &&
+          const isMainFrame = Boolean(mainFrameId && ev.frameId === mainFrameId);
+          const hasFramingBlocker =
             status >= 200 &&
             status < 300 &&
             rawHeaders.some((h) => {
               const lower = h.name.toLowerCase();
-              return (
-                lower === 'x-frame-options' ||
-                (lower === 'content-security-policy' && /frame-ancestors/i.test(h.value))
-              );
+              if (lower === 'x-frame-options') return true;
+              if (lower === 'content-security-policy' && /frame-ancestors/i.test(h.value)) {
+                const match = /frame-ancestors\s+([^;]+)/i.exec(h.value);
+                const val = (match?.[1] ?? '').trim();
+                return val !== '*';
+              }
+              return false;
             });
 
-          if (!hasBlocker) {
+          // Track whether the active top-level document allows direct client iframe embedding
+          if (isMainFrame && status >= 200 && status < 300 && session.page === page) {
+            session.mainDocEmbedBlocked = hasFramingBlocker;
+          }
+
+          if (isMainFrame || !hasFramingBlocker) {
             await cdp.send('Fetch.continueResponse', { requestId: ev.requestId });
             return;
           }
@@ -851,6 +883,16 @@ export class BibSessionManager {
       await page.exposeFunction('__bibMutationPing', () => {
         if (session.destroyed || session.page !== page) return;
         this.scheduleSnapshotPush(session, false, 65);
+      });
+    } catch {
+      // Already exposed on this page
+    }
+
+    try {
+      await page.exposeFunction('__bibRtcIce', (streamId: string, candidate: Record<string, unknown>) => {
+        if (session.destroyed || !session.socket || session.socket.destroyed) return;
+        if (session.activeRtc?.streamId !== streamId) return;
+        sendWsJson(session.socket, { type: 'rtc_ice', streamId, candidate });
       });
     } catch {
       // Already exposed on this page
@@ -1053,9 +1095,9 @@ export class BibSessionManager {
         return;
       }
 
-      // Activate or deactivate adaptive `<canvas>` live streaming strictly based on
-      // whether the current page (or any nested iframe) renders a large `<canvas>`.
-      this.syncCanvasStreamState(session, snap.hasStreamCanvas);
+      // Activate, offload, or deactivate adaptive `<canvas>` live streaming strictly
+      // based on whether the current page (or any nested iframe) renders a large `<canvas>`.
+      void this.syncCanvasStreamState(session, snap.hasStreamCanvas, snap.primaryStreamCanvas, snap.url);
 
       const styleHashInput = snap.styles.map((s) => `${s.key}|${s.media ?? ''}|${s.content}`).join('\n');
       const hash = crypto
@@ -1102,25 +1144,252 @@ export class BibSessionManager {
     }
   }
 
-  private syncCanvasStreamState(session: LiveSession, hasStreamCanvas: boolean): void {
-    const shouldStream = hasStreamCanvas && session.canvasStreamFps > 0 && !session.destroyed;
-    if (shouldStream && !session.activeCanvasStreaming) {
+  private setActiveStreamMode(
+    session: LiveSession,
+    mode: BibActiveStreamMode,
+    url?: string,
+    reason?: string
+  ): void {
+    if (session.activeStreamMode === mode && (mode !== 'native-iframe' || session.lastUrl === url)) {
+      return;
+    }
+    session.activeStreamMode = mode;
+    this.emitLifecycle({ type: 'stream_mode', sessionId: session.id, mode, url, reason });
+    sendWsJson(session.socket, { type: 'stream_mode', mode, url, reason });
+  }
+
+  private async closeActiveRtc(session: LiveSession): Promise<void> {
+    const rtc = session.activeRtc;
+    if (!rtc) return;
+    session.activeRtc = null;
+    sendWsJson(session.socket, { type: 'rtc_close', streamId: rtc.streamId });
+    if (!rtc.frame.isDetached()) {
+      await rtc.frame
+        .evaluate((id: string) => {
+          const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> }).__bibRtcPeers;
+          const pc = peers?.[id];
+          if (pc) {
+            try {
+              for (const s of pc.getSenders()) s.track?.stop();
+              pc.close();
+            } catch {}
+            delete peers[id];
+          }
+        }, rtc.streamId)
+        .catch(() => {});
+    }
+  }
+
+  private stopCanvasPollLoop(session: LiveSession): void {
+    if (session.canvasStreamTimer) {
+      clearTimeout(session.canvasStreamTimer);
+      session.canvasStreamTimer = null;
+    }
+    session.lastCanvasHashes.clear();
+  }
+
+  private async startServerWebRtc(
+    session: LiveSession,
+    target: { frameKey: string; bibId: string; width: number; height: number },
+    pageUrl: string
+  ): Promise<boolean> {
+    const frame = session.frameIdMap.get(target.frameKey) || session.page.mainFrame();
+    if (!frame || frame.isDetached()) return false;
+
+    await this.closeActiveRtc(session);
+    const streamId = `rtc_${crypto.randomBytes(4).toString('hex')}`;
+    const fps = Math.max(10, Math.min(30, session.canvasStreamFps > 0 ? Math.max(20, session.canvasStreamFps) : 24));
+    const iceServers = this.config.streamIceServers;
+
+    try {
+      const offer = await frame.evaluate(
+        async ({
+          id,
+          bibId,
+          targetFps,
+          servers,
+        }: {
+          id: string;
+          bibId: string;
+          targetFps: number;
+          servers: BibIceServer[];
+        }) => {
+          if (typeof RTCPeerConnection === 'undefined') return null;
+          const cv = document.querySelector(`canvas[data-bib-id="${bibId}"]`) as HTMLCanvasElement | null;
+          if (!cv || typeof cv.captureStream !== 'function') return null;
+
+          let stream: MediaStream;
+          try {
+            stream = cv.captureStream(targetFps);
+          } catch {
+            return null;
+          }
+          if (!stream || stream.getVideoTracks().length === 0) return null;
+
+          const winAny = window as unknown as {
+            __bibRtcPeers?: Record<string, RTCPeerConnection>;
+            __bibRtcIce?: (sid: string, c: Record<string, unknown>) => void;
+          };
+          if (!winAny.__bibRtcPeers) winAny.__bibRtcPeers = {};
+
+          const pc = new RTCPeerConnection({ iceServers: servers });
+          winAny.__bibRtcPeers[id] = pc;
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate && typeof winAny.__bibRtcIce === 'function') {
+              try {
+                winAny.__bibRtcIce(id, ev.candidate.toJSON() as Record<string, unknown>);
+              } catch {}
+            }
+          };
+
+          for (const track of stream.getTracks()) {
+            pc.addTrack(track, stream);
+          }
+          const desc = await pc.createOffer();
+          await pc.setLocalDescription(desc);
+          return desc.sdp || null;
+        },
+        { id: streamId, bibId: target.bibId, targetFps: fps, servers: iceServers }
+      );
+
+      if (!offer || session.destroyed || !session.socket || session.socket.destroyed) {
+        return false;
+      }
+
+      session.activeRtc = { streamId, frameKey: target.frameKey, bibId: target.bibId, frame };
+      this.setActiveStreamMode(session, 'server-webrtc', pageUrl, 'chromium-webrtc');
+      sendWsJson(session.socket, {
+        type: 'rtc_offer',
+        streamId,
+        frameKey: target.frameKey,
+        bibId: target.bibId,
+        sdp: offer,
+        ...(iceServers.length > 0 ? { iceServers } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async syncCanvasStreamState(
+    session: LiveSession,
+    hasStreamCanvas: boolean,
+    primaryCanvas?: { frameKey: string; bibId: string; width: number; height: number },
+    pageUrl?: string
+  ): Promise<void> {
+    session.lastPrimaryCanvas = primaryCanvas;
+    const url = pageUrl || session.lastUrl || '';
+
+    if (!hasStreamCanvas || session.streamMode === 'off' || session.canvasStreamFps <= 0 || session.destroyed) {
+      session.activeCanvasStreaming = false;
+      this.stopCanvasPollLoop(session);
+      await this.closeActiveRtc(session);
+      if (!session.destroyed) {
+        this.setActiveStreamMode(session, 'dom', url || undefined, 'no-active-canvas');
+      }
+      return;
+    }
+
+    const isHttp = url.startsWith('http://') || url.startsWith('https://');
+    let hasHttpOnlyCookies = false;
+    if (isHttp) {
+      try {
+        const cookies = await session.context.cookies(url);
+        hasHttpOnlyCookies = cookies.some((c) => c.httpOnly);
+      } catch {
+        hasHttpOnlyCookies = true;
+      }
+    }
+
+    const canNativeIframe = Boolean(
+      isHttp && !session.mainDocEmbedBlocked && !hasHttpOnlyCookies && session.failedOffloadUrl !== url
+    );
+
+    let effectivePref: BibStreamModePreference = session.streamMode;
+    if (this.config.shouldOffloadStream && isHttp) {
+      const override = await Promise.resolve(
+        this.config.shouldOffloadStream({
+          sessionId: session.id,
+          url,
+          canNativeIframe,
+          hasHttpOnlyCookies,
+        })
+      ).catch(() => undefined);
+      if (
+        override === 'auto' ||
+        override === 'client' ||
+        override === 'server' ||
+        override === 'server-webrtc' ||
+        override === 'server-canvas' ||
+        override === 'off'
+      ) {
+        effectivePref = override;
+      }
+    }
+
+    if (effectivePref === 'off') {
+      session.activeCanvasStreaming = false;
+      this.stopCanvasPollLoop(session);
+      await this.closeActiveRtc(session);
+      this.setActiveStreamMode(session, 'dom', url, 'disabled-by-policy');
+      return;
+    }
+
+    // Tier 1: 100% Client Offload via native <iframe> (0% server CPU & bandwidth!)
+    if ((effectivePref === 'auto' || effectivePref === 'client') && canNativeIframe) {
+      session.activeCanvasStreaming = false;
+      this.stopCanvasPollLoop(session);
+      await this.closeActiveRtc(session);
+      this.setActiveStreamMode(session, 'native-iframe', url, 'embeddable-direct');
+      return;
+    }
+
+    // Tier 2: Direct Chromium WebRTC (24-30 FPS native video, 0% Node re-encoding!)
+    const rtcKey = primaryCanvas ? `${url}|${primaryCanvas.frameKey}:${primaryCanvas.bibId}` : '';
+    if (
+      (effectivePref === 'auto' ||
+        effectivePref === 'client' ||
+        effectivePref === 'server' ||
+        effectivePref === 'server-webrtc') &&
+      primaryCanvas &&
+      rtcKey !== session.failedWebRtcKey
+    ) {
+      session.activeCanvasStreaming = true;
+      this.stopCanvasPollLoop(session);
+      if (
+        session.activeRtc &&
+        session.activeRtc.frameKey === primaryCanvas.frameKey &&
+        session.activeRtc.bibId === primaryCanvas.bibId
+      ) {
+        return;
+      }
+      const started = await this.startServerWebRtc(session, primaryCanvas, url);
+      if (started) return;
+      session.failedWebRtcKey = rtcKey;
+    }
+
+    // Tier 3: Universal WebP / GPU Screenshot Fallback over WebSocket (100% TCP, 0 B/s idle!)
+    await this.closeActiveRtc(session);
+    const reason =
+      effectivePref === 'server-canvas'
+        ? 'explicit-server-canvas'
+        : session.mainDocEmbedBlocked
+          ? 'iframe-blocked-fallback'
+          : hasHttpOnlyCookies
+            ? 'httponly-cookies-fallback'
+            : 'webrtc-fallback';
+    this.setActiveStreamMode(session, 'server-canvas', url, reason);
+    if (!session.activeCanvasStreaming || !session.canvasStreamTimer) {
       session.activeCanvasStreaming = true;
       session.lastCanvasChangeAt = Date.now();
       session.lastCanvasHashes.clear();
       this.scheduleCanvasTick(session, 60);
-    } else if (!shouldStream && session.activeCanvasStreaming) {
-      session.activeCanvasStreaming = false;
-      session.lastCanvasHashes.clear();
-      if (session.canvasStreamTimer) {
-        clearTimeout(session.canvasStreamTimer);
-        session.canvasStreamTimer = null;
-      }
     }
   }
 
   private pokeCanvasStream(session: LiveSession): void {
-    if (!session.activeCanvasStreaming || session.destroyed) return;
+    if (!session.activeCanvasStreaming || session.activeStreamMode !== 'server-canvas' || session.destroyed) return;
     session.lastCanvasChangeAt = Date.now();
     if (!session.canvasStreamInFlight) {
       if (session.canvasStreamTimer) {
@@ -1132,7 +1401,14 @@ export class BibSessionManager {
   }
 
   private scheduleCanvasTick(session: LiveSession, delayMs?: number): void {
-    if (!session.activeCanvasStreaming || session.destroyed || session.canvasStreamFps <= 0) return;
+    if (
+      !session.activeCanvasStreaming ||
+      session.activeStreamMode !== 'server-canvas' ||
+      session.destroyed ||
+      session.canvasStreamFps <= 0
+    ) {
+      return;
+    }
     if (session.canvasStreamTimer) return;
 
     const baseInterval = Math.max(33, Math.round(1000 / session.canvasStreamFps));
@@ -1274,7 +1550,7 @@ export class BibSessionManager {
         session.lastCanvasChangeAt = Date.now();
       } else if (!foundAnyCanvas && Date.now() - session.lastCanvasChangeAt > 3000) {
         // Canvas disappeared from the DOM -> turn streaming off until a snapshot sees one again
-        this.syncCanvasStreamState(session, false);
+        void this.syncCanvasStreamState(session, false, undefined, session.lastUrl);
         return;
       }
     } catch {
@@ -1391,6 +1667,7 @@ export class BibSessionManager {
     if (session.fallbackTimer) clearInterval(session.fallbackTimer);
     if (session.mutationDebounceTimer) clearTimeout(session.mutationDebounceTimer);
     if (session.canvasStreamTimer) clearTimeout(session.canvasStreamTimer);
+    session.activeRtc = null;
     session.lastCanvasHashes.clear();
 
     void session.context.close().catch(() => {});
@@ -1425,15 +1702,78 @@ export class BibSessionManager {
           if (msg.popupPolicy === 'same-page' || msg.popupPolicy === 'notify-only' || msg.popupPolicy === 'block') {
             s.popupPolicy = msg.popupPolicy;
           }
+          if (
+            msg.streamMode === 'auto' ||
+            msg.streamMode === 'client' ||
+            msg.streamMode === 'server' ||
+            msg.streamMode === 'server-webrtc' ||
+            msg.streamMode === 'server-canvas' ||
+            msg.streamMode === 'off'
+          ) {
+            s.streamMode = msg.streamMode;
+            s.failedOffloadUrl = '';
+            s.failedWebRtcKey = '';
+            if (s.lastPrimaryCanvas || s.activeStreamMode !== 'dom') {
+              void this.syncCanvasStreamState(s, Boolean(s.lastPrimaryCanvas), s.lastPrimaryCanvas, s.lastUrl);
+            }
+          }
           if (typeof msg.canvasStreamFps === 'number' && Number.isFinite(msg.canvasStreamFps)) {
             s.canvasStreamFps = Math.max(0, Math.min(30, Math.round(msg.canvasStreamFps)));
             if (s.canvasStreamFps === 0) {
-              this.syncCanvasStreamState(s, false);
+              void this.syncCanvasStreamState(s, false, undefined, s.lastUrl);
             }
           }
           if (typeof msg.canvasQuality === 'number' && Number.isFinite(msg.canvasQuality)) {
             s.canvasQuality = Math.max(0.1, Math.min(1, msg.canvasQuality));
           }
+          return;
+        }
+        case 'rtc_answer': {
+          if (s.activeRtc && s.activeRtc.streamId === msg.streamId && !s.activeRtc.frame.isDetached()) {
+            await s.activeRtc.frame
+              .evaluate(
+                async ({ id, sdp }: { id: string; sdp: string }) => {
+                  const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> })
+                    .__bibRtcPeers;
+                  const pc = peers?.[id];
+                  if (pc) {
+                    await pc.setRemoteDescription({ type: 'answer', sdp });
+                  }
+                },
+                { id: msg.streamId, sdp: msg.sdp }
+              )
+              .catch(() => {});
+          }
+          return;
+        }
+        case 'rtc_ice': {
+          if (s.activeRtc && s.activeRtc.streamId === msg.streamId && !s.activeRtc.frame.isDetached()) {
+            await s.activeRtc.frame
+              .evaluate(
+                async ({ id, cand }: { id: string; cand: Record<string, unknown> }) => {
+                  const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> })
+                    .__bibRtcPeers;
+                  const pc = peers?.[id];
+                  if (pc) {
+                    await pc.addIceCandidate(cand as RTCIceCandidateInit);
+                  }
+                },
+                { id: msg.streamId, cand: msg.candidate }
+              )
+              .catch(() => {});
+          }
+          return;
+        }
+        case 'stream_fallback': {
+          if (msg.fromMode === 'native-iframe') {
+            s.failedOffloadUrl = s.lastUrl;
+          } else if (msg.fromMode === 'server-webrtc') {
+            if (s.lastPrimaryCanvas) {
+              s.failedWebRtcKey = `${s.lastUrl}|${s.lastPrimaryCanvas.frameKey}:${s.lastPrimaryCanvas.bibId}`;
+            }
+            await this.closeActiveRtc(s);
+          }
+          await this.syncCanvasStreamState(s, Boolean(s.lastPrimaryCanvas), s.lastPrimaryCanvas, s.lastUrl);
           return;
         }
         case 'resize': {
@@ -1486,7 +1826,10 @@ export class BibSessionManager {
           s.context = newCtx;
           s.page = newPage;
           s.pages = [newPage];
-          this.syncCanvasStreamState(s, false);
+          s.mainDocEmbedBlocked = false;
+          s.failedOffloadUrl = '';
+          s.failedWebRtcKey = '';
+          await this.syncCanvasStreamState(s, false, undefined, '');
           s.sessionStorageByOrigin = { ...msg.context.sessionStorageByOrigin };
           s.lastSnapshotHash = '';
           s.lastUrl = '';
@@ -1542,6 +1885,10 @@ export class BibSessionManager {
             return;
           }
 
+          s.mainDocEmbedBlocked = false;
+          s.failedOffloadUrl = '';
+          s.failedWebRtcKey = '';
+          await this.syncCanvasStreamState(s, false, undefined, '');
           sendWsJson(s.socket, { type: 'navigating', url: target });
           await s.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
           await s.page.waitForTimeout(300);
@@ -1736,6 +2083,8 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
     blockServerMedia: options.blockServerMedia ?? true,
     popupPolicy: options.popupPolicy ?? 'same-page',
+    streamMode: options.streamMode ?? 'auto',
+    streamIceServers: options.streamIceServers ?? [],
     canvasStreamFps: Math.max(0, Math.min(30, Math.round(options.canvasStreamFps ?? 12))),
     canvasQuality: Math.max(0.1, Math.min(1, options.canvasQuality ?? 0.75)),
     disconnectGraceMs: options.disconnectGraceMs ?? 120_000,
@@ -1747,6 +2096,7 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     validateUrl: options.validateUrl,
     resolveInitialContext: options.resolveInitialContext,
     onPopup: options.onPopup,
+    shouldOffloadStream: options.shouldOffloadStream,
     onSessionEvent: options.onSessionEvent,
   };
 }

@@ -1,16 +1,19 @@
 import {
   isServerMessage,
+  type BibActiveStreamMode,
   type BibConnectionStatus,
   type BibDownloadEvent,
   type BibLogLevel,
   type BibPopupEvent,
   type BibPopupPolicy,
+  type BibStreamModeEvent,
+  type BibStreamModePreference,
   type BibStreamStats,
   type ClientToServerMessage,
   type PortableUserContext,
   type ServerToClientMessage,
 } from '../protocol/index.js';
-import { morphChildren, paintCanvasFrame, reconcileHeadStyles } from './domMorph.js';
+import { findCanvasByFrameAndId, morphChildren, paintCanvasFrame, reconcileHeadStyles } from './domMorph.js';
 import { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';
 
 const SHELL_SRCDOC = `<!doctype html>
@@ -41,6 +44,12 @@ export interface BibClientOptions {
    * `'same-page'` (default), `'notify-only'`, or `'block'`.
    */
   popupPolicy?: BibPopupPolicy;
+  /**
+   * Preferred offload strategy for live `<canvas>` streaming pages:
+   * `'auto'` (default: `native-iframe` -> `server-webrtc` -> `server-canvas`),
+   * `'client'`, `'server'`, `'server-webrtc'`, `'server-canvas'`, or `'off'`.
+   */
+  streamMode?: BibStreamModePreference;
   /**
    * Optional per-session target FPS for adaptive live `<canvas>` streaming
    * (e.g. Windows RDP/VNC/Guacamole viewers). Set `0` to disable. Defaults to server setting (`12`).
@@ -82,6 +91,7 @@ export interface BibClientEventMap {
   history: { canGoBack: boolean; canGoForward: boolean };
   stats: BibStreamStats;
   popup: BibPopupEvent;
+  stream_mode: BibStreamModeEvent;
   download: BibDownloadEvent;
   context: {
     action: 'exported' | 'imported';
@@ -138,6 +148,16 @@ export class BibClient {
 
   private container: HTMLElement | null = null;
   private iframe: HTMLIFrameElement | null = null;
+  private offloadIframe: HTMLIFrameElement | null = null;
+  private rtcPeer: {
+    streamId: string;
+    frameKey: string;
+    bibId: string;
+    pc: RTCPeerConnection;
+    video: HTMLVideoElement;
+    rafId: number | null;
+    watchdog: ReturnType<typeof setTimeout> | null;
+  } | null = null;
   private bridge: MirrorEventBridgeHandle | null = null;
   private bridgeDoc: Document | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -167,6 +187,7 @@ export class BibClient {
   private _title = '';
   private _canGoBack = false;
   private _canGoForward = false;
+  private _streamMode: BibActiveStreamMode = 'dom';
   private _resumedCount = 0;
   private _stats: BibStreamStats = {
     bytes: 0,
@@ -216,6 +237,9 @@ export class BibClient {
   }
   get canGoForward(): boolean {
     return this._canGoForward;
+  }
+  get streamMode(): BibActiveStreamMode {
+    return this._streamMode;
   }
   get resumedCount(): number {
     return this._resumedCount;
@@ -403,6 +427,8 @@ export class BibClient {
 
   navigate(url: string): void {
     this.bridge?.flushPendingInput();
+    this.teardownOffloadIframe();
+    this.teardownRtcPeer();
     this.pendingUrl = url;
     if (!this.send({ type: 'navigate', url })) {
       // Queued in `pendingUrl`; will navigate automatically once `ready` arrives
@@ -411,16 +437,22 @@ export class BibClient {
 
   back(): void {
     this.bridge?.flushPendingInput();
+    this.teardownOffloadIframe();
+    this.teardownRtcPeer();
     this.send({ type: 'back' });
   }
 
   forward(): void {
     this.bridge?.flushPendingInput();
+    this.teardownOffloadIframe();
+    this.teardownRtcPeer();
     this.send({ type: 'forward' });
   }
 
   reload(): void {
     this.bridge?.flushPendingInput();
+    this.teardownOffloadIframe();
+    this.teardownRtcPeer();
     this.send({ type: 'reload' });
   }
 
@@ -431,6 +463,7 @@ export class BibClient {
   setOptions(options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
+    streamMode?: BibStreamModePreference;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }): void {
@@ -621,7 +654,194 @@ export class BibClient {
     });
   }
 
+  private teardownOffloadIframe(): void {
+    if (this.offloadIframe) {
+      this.offloadIframe.remove();
+      this.offloadIframe = null;
+    }
+    if (this.iframe) {
+      this.iframe.style.display = 'block';
+    }
+  }
+
+  private mountOffloadIframe(url: string): void {
+    if (!this.container) return;
+    // Mixed-content guard: an HTTPS host page cannot natively embed an HTTP URL
+    if (
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'https:' &&
+      url.startsWith('http://')
+    ) {
+      this.send({ type: 'stream_fallback', fromMode: 'native-iframe', reason: 'mixed-content' });
+      return;
+    }
+
+    if (this.offloadIframe && this.offloadIframe.getAttribute('src') === url) {
+      if (this.iframe) this.iframe.style.display = 'none';
+      return;
+    }
+
+    this.teardownOffloadIframe();
+    const ifr = this.container.ownerDocument.createElement('iframe');
+    ifr.setAttribute('data-bib-offload', 'native-iframe');
+    ifr.setAttribute('allow', 'fullscreen; clipboard-read; clipboard-write; autoplay');
+    ifr.setAttribute('allowfullscreen', '');
+    ifr.style.width = '100%';
+    ifr.style.height = '100%';
+    ifr.style.border = '0';
+    ifr.style.display = 'block';
+    ifr.onerror = () => {
+      if (this.offloadIframe === ifr) {
+        this.teardownOffloadIframe();
+        this.send({ type: 'stream_fallback', fromMode: 'native-iframe', reason: 'iframe-error' });
+      }
+    };
+    ifr.src = url;
+    if (this.iframe) this.iframe.style.display = 'none';
+    this.container.appendChild(ifr);
+    this.offloadIframe = ifr;
+  }
+
+  private teardownRtcPeer(): void {
+    const peer = this.rtcPeer;
+    if (!peer) return;
+    this.rtcPeer = null;
+    if (peer.watchdog !== null) clearTimeout(peer.watchdog);
+    if (peer.rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(peer.rafId);
+    }
+    try {
+      peer.video.pause();
+      peer.video.srcObject = null;
+    } catch {}
+    try {
+      peer.pc.close();
+    } catch {}
+  }
+
+  private async handleRtcOffer(msg: Extract<ServerToClientMessage, { type: 'rtc_offer' }>): Promise<void> {
+    this.teardownRtcPeer();
+    if (typeof RTCPeerConnection === 'undefined') {
+      this.send({
+        type: 'stream_fallback',
+        streamId: msg.streamId,
+        fromMode: 'server-webrtc',
+        reason: 'webrtc-unavailable',
+      });
+      return;
+    }
+
+    try {
+      const pc = new RTCPeerConnection({ iceServers: msg.iceServers ?? [] });
+      const video = document.createElement('video');
+      video.autoplay = true;
+      video.muted = true;
+      video.playsInline = true;
+
+      const peerState = {
+        streamId: msg.streamId,
+        frameKey: msg.frameKey,
+        bibId: msg.bibId,
+        pc,
+        video,
+        rafId: null as number | null,
+        watchdog: null as ReturnType<typeof setTimeout> | null,
+      };
+      this.rtcPeer = peerState;
+
+      const triggerFallback = (reason: string) => {
+        if (this.rtcPeer !== peerState) return;
+        this.teardownRtcPeer();
+        this.send({
+          type: 'stream_fallback',
+          streamId: msg.streamId,
+          fromMode: 'server-webrtc',
+          reason,
+        });
+      };
+
+      // Fall back seamlessly to WebP/GPU server-canvas if corporate firewall blocks WebRTC ICE
+      peerState.watchdog = setTimeout(() => {
+        if (
+          this.rtcPeer === peerState &&
+          pc.iceConnectionState !== 'connected' &&
+          pc.iceConnectionState !== 'completed'
+        ) {
+          triggerFallback('ice-timeout');
+        }
+      }, 3000);
+
+      pc.onicecandidate = (ev) => {
+        if (this.rtcPeer !== peerState || !ev.candidate) return;
+        this.send({
+          type: 'rtc_ice',
+          streamId: msg.streamId,
+          candidate: ev.candidate.toJSON() as Record<string, unknown>,
+        });
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (this.rtcPeer !== peerState) return;
+        if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          if (peerState.watchdog !== null) {
+            clearTimeout(peerState.watchdog);
+            peerState.watchdog = null;
+          }
+        } else if (pc.iceConnectionState === 'failed') {
+          triggerFallback('ice-failed');
+        }
+      };
+
+      pc.ontrack = (ev) => {
+        if (this.rtcPeer !== peerState) return;
+        const stream = ev.streams[0] || new MediaStream([ev.track]);
+        video.srcObject = stream;
+        void video.play().catch(() => {});
+
+        const renderLoop = () => {
+          if (this.rtcPeer !== peerState) return;
+          const doc = this.iframe?.contentDocument;
+          if (doc && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            const cv = findCanvasByFrameAndId(doc, peerState.frameKey, peerState.bibId);
+            if (cv) {
+              if (cv.width !== video.videoWidth) cv.width = video.videoWidth;
+              if (cv.height !== video.videoHeight) cv.height = video.videoHeight;
+              const ctx = cv.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(video, 0, 0, cv.width, cv.height);
+                cv.setAttribute('data-bib-rtc-active', '1');
+              }
+            }
+          }
+          if (typeof requestAnimationFrame !== 'undefined') {
+            peerState.rafId = requestAnimationFrame(renderLoop);
+          }
+        };
+        if (typeof requestAnimationFrame !== 'undefined') {
+          peerState.rafId = requestAnimationFrame(renderLoop);
+        }
+      };
+
+      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (this.rtcPeer === peerState && answer.sdp) {
+        this.send({ type: 'rtc_answer', streamId: msg.streamId, sdp: answer.sdp });
+      }
+    } catch {
+      this.teardownRtcPeer();
+      this.send({
+        type: 'stream_fallback',
+        streamId: msg.streamId,
+        fromMode: 'server-webrtc',
+        reason: 'rtc-offer-error',
+      });
+    }
+  }
+
   private unmountDom(): void {
+    this.teardownOffloadIframe();
+    this.teardownRtcPeer();
     if (this.resizeTimer !== null) {
       clearTimeout(this.resizeTimer);
       this.resizeTimer = null;
@@ -708,6 +928,7 @@ export class BibClient {
           (typeof this.options.blockServerMedia === 'boolean' &&
             this.options.blockServerMedia !== msg.blockServerMedia) ||
           (this.options.popupPolicy && this.options.popupPolicy !== msg.popupPolicy) ||
+          this.options.streamMode !== undefined ||
           typeof this.options.canvasStreamFps === 'number' ||
           typeof this.options.canvasQuality === 'number'
         ) {
@@ -718,6 +939,7 @@ export class BibClient {
                 ? { blockServerMedia: this.options.blockServerMedia }
                 : {}),
               ...(this.options.popupPolicy ? { popupPolicy: this.options.popupPolicy } : {}),
+              ...(this.options.streamMode ? { streamMode: this.options.streamMode } : {}),
               ...(typeof this.options.canvasStreamFps === 'number'
                 ? { canvasStreamFps: this.options.canvasStreamFps }
                 : {}),
@@ -801,6 +1023,40 @@ export class BibClient {
         const doc = this.iframe?.contentDocument;
         if (doc) {
           paintCanvasFrame(doc, msg.frameKey, msg.bibId, msg.dataUrl, msg.width, msg.height);
+        }
+        return;
+      }
+
+      case 'stream_mode': {
+        this._streamMode = msg.mode;
+        if (msg.mode === 'native-iframe' && msg.url) {
+          this.teardownRtcPeer();
+          this.mountOffloadIframe(msg.url);
+        } else {
+          this.teardownOffloadIframe();
+          if (msg.mode !== 'server-webrtc') {
+            this.teardownRtcPeer();
+          }
+        }
+        this.emit('stream_mode', { mode: msg.mode, url: msg.url, reason: msg.reason });
+        return;
+      }
+
+      case 'rtc_offer': {
+        void this.handleRtcOffer(msg);
+        return;
+      }
+
+      case 'rtc_ice': {
+        if (this.rtcPeer && this.rtcPeer.streamId === msg.streamId) {
+          void this.rtcPeer.pc.addIceCandidate(msg.candidate as RTCIceCandidateInit).catch(() => {});
+        }
+        return;
+      }
+
+      case 'rtc_close': {
+        if (this.rtcPeer && this.rtcPeer.streamId === msg.streamId) {
+          this.teardownRtcPeer();
         }
         return;
       }

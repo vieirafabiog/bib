@@ -120,6 +120,20 @@ function findDocumentForFrameKey(rootDoc: Document, frameKey: string): Document 
 }
 
 /**
+ * Locates a `<canvas>` by its `frameKey` and `data-bib-id` inside either the
+ * top-level mirror document or a nested child `<iframe>`.
+ */
+export function findCanvasByFrameAndId(
+  rootDoc: Document,
+  frameKey: string,
+  bibId: string
+): HTMLCanvasElement | null {
+  const targetDoc = findDocumentForFrameKey(rootDoc, frameKey);
+  if (!targetDoc) return null;
+  return targetDoc.querySelector(`canvas[data-bib-id="${bibId}"]`) as HTMLCanvasElement | null;
+}
+
+/**
  * Paints a live streamed `canvas_frame` payload directly onto the target
  * `<canvas>` inside the mirror document (or a nested child `<iframe>`) without
  * triggering a full DOM snapshot or stylesheet diff.
@@ -132,9 +146,7 @@ export function paintCanvasFrame(
   width?: number,
   height?: number
 ): boolean {
-  const targetDoc = findDocumentForFrameKey(rootDoc, frameKey);
-  if (!targetDoc) return false;
-  const el = targetDoc.querySelector(`canvas[data-bib-id="${bibId}"]`) as HTMLCanvasElement | null;
+  const el = findCanvasByFrameAndId(rootDoc, frameKey, bibId);
   if (!el) return false;
 
   el.setAttribute('data-bib-canvas-img', dataUrl);

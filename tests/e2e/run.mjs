@@ -257,12 +257,12 @@ const RDP_CANVAS_HTML = `<!doctype html>
 
     drawBlobFrame();
     const timer = setInterval(() => {
-      if (tick >= 8) {
+      if (tick >= 40) {
         clearInterval(timer);
         return;
       }
       drawBlobFrame();
-    }, 140);
+    }, 120);
 
     cv.addEventListener('mousedown', (e) => {
       if (e.button === 0) clicks++;
@@ -460,6 +460,12 @@ async function run() {
     if (pathname === '/target/rdp-canvas') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.setHeader('X-Frame-Options', 'DENY');
+      res.end(RDP_CANVAS_HTML);
+      return;
+    }
+    if (pathname === '/target/embeddable-canvas') {
+      // Embeddable streaming canvas (no XFO/CSP blocker) -> eligible for Tier 1 native-iframe offload!
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(RDP_CANVAS_HTML);
       return;
     }
@@ -1050,38 +1056,41 @@ async function run() {
     }
 
     // =========================================================================
-    // Scenario 9: Live <canvas> Video/RDP Streaming (Blob tiles + WebP + Mouse/Wheel/Keyboard)
+    // Scenario 9: 4-Tier Adaptive Streaming Offload
+    //   Tier 1: native-iframe (100% client offload when embeddable & no HttpOnly cookies)
+    //   Tier 2: server-webrtc (direct Chromium WebRTC when XFO blocks iframe) + full canvas controls
+    //   Tier 3: server-canvas (explicit WebP/GPU over WebSocket fallback)
+    //   Tier 0: dom (automatic teardown when returning to a regular HTML page)
     // =========================================================================
     {
+      // Tier 1: Embeddable canvas on clean origin (localhost, zero HttpOnly cookies, no XFO) -> native-iframe!
       await page.evaluate((u) => {
-        window.__bib.setOptions({ canvasStreamFps: 12, canvasQuality: 0.75 });
+        window.__bib.setOptions({ streamMode: 'auto', canvasStreamFps: 12, canvasQuality: 0.75 });
+        window.__bib.navigate(u);
+      }, `http://localhost:${port}/target/embeddable-canvas`);
+
+      await page.waitForFunction(() => window.__bib.streamMode === 'native-iframe', null, { timeout: 10_000 });
+      const offloadSrc = await page.evaluate(
+        () => document.querySelector('#vp1 iframe[data-bib-offload="native-iframe"]')?.getAttribute('src') || ''
+      );
+      const tier1Ok = offloadSrc.includes('/target/embeddable-canvas');
+
+      // Tier 2: XFO: DENY canvas -> auto-cascades to server-webrtc (Chromium WebRTC -> <canvas>)!
+      await page.evaluate((u) => {
         window.__bib.navigate(u);
       }, `${origin}/target/rdp-canvas`);
 
-      await waitForMirror(
+      await page.waitForFunction(() => window.__bib.streamMode === 'server-webrtc', null, { timeout: 10_000 });
+      const rtcPainted = await waitForMirror(
         page,
         '#vp1',
-        () => ({ ok: Boolean(document.getElementById('rdp-screen')) }),
+        () => ({ ok: document.getElementById('rdp-screen')?.getAttribute('data-bib-rtc-active') === '1' }),
         null,
         10_000
       );
 
-      // Observe distinct live streamed canvas_frame updates arriving WITHOUT DOM mutations
+      // Exercise full remote-desktop controls directly on the WebRTC-rendered <canvas>
       const frame = await getMirrorFrame(page, '#vp1');
-      const seenFrames = new Set();
-      const pollStart = Date.now();
-      while (Date.now() - pollStart < 2500 && seenFrames.size < 3) {
-        const src = await frame.evaluate(
-          () => document.getElementById('rdp-screen')?.getAttribute('data-bib-canvas-img') || ''
-        );
-        if (src && src.startsWith('data:image/')) {
-          seenFrames.add(src);
-        }
-        await page.waitForTimeout(100);
-      }
-
-      // Exercise full remote-desktop controls directly on the mirrored <canvas>:
-      // left-click (focuses canvas), right-click (contextmenu), wheel scroll, and keyboard typing!
       const canvasLoc = frame.locator('#rdp-screen');
       await canvasLoc.click({ position: { x: 100, y: 100 } });
       await canvasLoc.click({ button: 'right', position: { x: 120, y: 120 } });
@@ -1109,14 +1118,38 @@ async function run() {
         8000
       );
 
-      const isWebpOrJpeg = Array.from(seenFrames).some(
-        (f) => f.startsWith('data:image/webp') || f.startsWith('data:image/jpeg')
+      // Tier 3: Explicit switch to server-canvas (WebP frames over WebSocket)
+      await page.evaluate(() => window.__bib.setOptions({ streamMode: 'server-canvas' }));
+      await page.waitForFunction(() => window.__bib.streamMode === 'server-canvas', null, { timeout: 8000 });
+      const seenFrames = new Set();
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < 2500 && seenFrames.size < 3) {
+        const src = await frame.evaluate(
+          () => document.getElementById('rdp-screen')?.getAttribute('data-bib-canvas-img') || ''
+        );
+        if (src && (src.startsWith('data:image/webp') || src.startsWith('data:image/jpeg'))) {
+          seenFrames.add(src);
+        }
+        await page.waitForTimeout(100);
+      }
+
+      // Tier 0: Navigate to regular HTML page -> automatically returns to 'dom' (0 streaming)
+      await page.evaluate((u) => {
+        window.__bib.setOptions({ streamMode: 'auto' });
+        window.__bib.navigate(u);
+      }, `${origin}/target/page2`);
+      await page.waitForFunction(() => window.__bib.streamMode === 'dom', null, { timeout: 8000 });
+      const backToDomOk = await page.evaluate(
+        () =>
+          window.__bib.streamMode === 'dom' &&
+          !document.querySelector('#vp1 iframe[data-bib-offload="native-iframe"]')
       );
-      const passed = seenFrames.size >= 3 && isWebpOrJpeg && controlsOk.ok;
+
+      const passed = tier1Ok && rtcPainted.ok && controlsOk.ok && seenFrames.size >= 3 && backToDomOk;
       record(
-        'Scenario 9: Live <canvas> Streaming (Blob Tiles + WebP Frames + Mouse/RightClick/Wheel/Keys)',
+        'Scenario 9: 4-Tier Adaptive Streaming (native-iframe -> server-webrtc -> server-canvas -> dom)',
         passed,
-        `distinctFrames=${seenFrames.size}, webpOrJpeg=${isWebpOrJpeg}, state="${controlsOk.txt || ''}"`
+        `tier1NativeIframe=${tier1Ok}, tier2WebRtc=${rtcPainted.ok}, controls="${controlsOk.txt || ''}", tier3WebPFrames=${seenFrames.size}, tier0Dom=${backToDomOk}`
       );
     }
 

@@ -226,6 +226,31 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
     client.setOptions({ popupPolicy: 'notify-only' });
     expect(ws1.sent).toContainEqual({ type: 'set_options', popupPolicy: 'notify-only' });
 
+    // Stream offload mode transitions: native-iframe mounts direct iframe, dom tears it down
+    ws1.receive({
+      type: 'stream_mode',
+      mode: 'native-iframe',
+      url: 'https://vdi.example.com/desktop',
+      reason: 'embeddable-direct',
+    });
+    expect(client.streamMode).toBe('native-iframe');
+    expect(container.querySelector('iframe[data-bib-offload="native-iframe"]')?.getAttribute('src')).toBe(
+      'https://vdi.example.com/desktop'
+    );
+
+    ws1.receive({ type: 'stream_mode', mode: 'dom', reason: 'no-active-canvas' });
+    expect(client.streamMode).toBe('dom');
+    expect(container.querySelector('iframe[data-bib-offload="native-iframe"]')).toBeNull();
+
+    // When WebRTC is unavailable (jsdom), rtc_offer triggers automatic stream_fallback
+    ws1.receive({ type: 'rtc_offer', streamId: 'rtc_1', frameKey: 'f0', bibId: 'f0_9', sdp: 'v=0' });
+    expect(ws1.sent).toContainEqual({
+      type: 'stream_fallback',
+      streamId: 'rtc_1',
+      fromMode: 'server-webrtc',
+      reason: 'webrtc-unavailable',
+    });
+
     ws1.receive({
       type: 'snapshot',
       isNavigation: true,

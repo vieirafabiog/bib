@@ -6,6 +6,8 @@ import type {
   BibLogLevel,
   BibPopupEvent,
   BibPopupPolicy,
+  BibStreamModeEvent,
+  BibStreamModePreference,
   BibStreamStats,
   PortableUserContext,
 } from '../protocol/index.js';
@@ -20,6 +22,7 @@ export interface BibViewportHandle {
   setOptions: (options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
+    streamMode?: BibStreamModePreference;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }) => void;
@@ -48,6 +51,7 @@ export interface BibViewportProps extends Omit<BibClientOptions, 'initialUrl'> {
   onHistoryChange?: (canGoBack: boolean, canGoForward: boolean) => void;
   onStats?: (stats: BibStreamStats) => void;
   onPopup?: (popup: BibPopupEvent) => void;
+  onStreamModeChange?: (event: BibStreamModeEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
@@ -73,6 +77,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     sessionId,
     blockServerMedia,
     popupPolicy,
+    streamMode,
     canvasStreamFps,
     canvasQuality,
     autoReconnect,
@@ -89,6 +94,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     onHistoryChange,
     onStats,
     onPopup,
+    onStreamModeChange,
     onDownload,
     onContext,
     onLog,
@@ -107,6 +113,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     sessionId,
     blockServerMedia,
     popupPolicy,
+    streamMode,
     canvasStreamFps,
     canvasQuality,
     autoReconnect,
@@ -137,6 +144,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     onHistoryChange,
     onStats,
     onPopup,
+    onStreamModeChange,
     onDownload,
     onContext,
     onLog,
@@ -154,12 +162,14 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
   // Sync dynamic option prop changes without recreating the session
   const lastMediaOptRef = useRef<boolean | undefined>(blockServerMedia);
   const lastPopupPolicyRef = useRef<BibPopupPolicy | undefined>(popupPolicy);
+  const lastStreamModeRef = useRef<BibStreamModePreference | undefined>(streamMode);
   const lastCanvasFpsRef = useRef<number | undefined>(canvasStreamFps);
   const lastCanvasQualityRef = useRef<number | undefined>(canvasQuality);
   useEffect(() => {
     const patch: {
       blockServerMedia?: boolean;
       popupPolicy?: BibPopupPolicy;
+      streamMode?: BibStreamModePreference;
       canvasStreamFps?: number;
       canvasQuality?: number;
     } = {};
@@ -170,6 +180,10 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     if (popupPolicy && popupPolicy !== lastPopupPolicyRef.current) {
       lastPopupPolicyRef.current = popupPolicy;
       patch.popupPolicy = popupPolicy;
+    }
+    if (streamMode && streamMode !== lastStreamModeRef.current) {
+      lastStreamModeRef.current = streamMode;
+      patch.streamMode = streamMode;
     }
     if (typeof canvasStreamFps === 'number' && canvasStreamFps !== lastCanvasFpsRef.current) {
       lastCanvasFpsRef.current = canvasStreamFps;
@@ -182,12 +196,13 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     if (
       patch.blockServerMedia !== undefined ||
       patch.popupPolicy !== undefined ||
+      patch.streamMode !== undefined ||
       patch.canvasStreamFps !== undefined ||
       patch.canvasQuality !== undefined
     ) {
       bib.setOptions(patch);
     }
-  }, [blockServerMedia, popupPolicy, canvasStreamFps, canvasQuality, bib.setOptions]);
+  }, [blockServerMedia, popupPolicy, streamMode, canvasStreamFps, canvasQuality, bib.setOptions]);
 
   useImperativeHandle(
     ref,

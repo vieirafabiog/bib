@@ -385,19 +385,40 @@ const bib = createBibServer({
 
 For ordinary web pages (search engines, ERPs, dashboards, portals), `bib` streams **zero video** — only event-driven HTML and CSS patches (`0 B/s` when idle).
 
-When a target site legitimately renders a live video or remote desktop inside a `<canvas>` (such as HTML5 Windows RDP clients, Apache Guacamole, noVNC, TSplus, or WebGL viewers), `bib` automatically engages a lightweight hybrid channel strictly for that `<canvas>`:
+When a target site legitimately renders a live remote desktop or video stream inside a large `<canvas>` (such as HTML5 Windows RDP, Apache Guacamole, noVNC, TSplus, or WebGL viewers), `bib` runs an **automatic 4-tier offload cascade** (`streamMode: 'auto'`, configurable per server, per URL, or per viewport):
 
-- **Zero overhead on normal pages:** The canvas loop stays completely off until a page (or nested `<iframe>`) actually renders an active large `<canvas>`, and turns right back off when navigating away.
-- **Compact WebP frames & `0 B/s` idle dedup:** Encodes updated `<canvas>` frames as WebP (`canvasQuality`, default `0.75`) at up to `canvasStreamFps` (default `12` FPS), with automatic GPU screenshot fallback for `OffscreenCanvas` Web Workers or cross-origin tainted canvases, and skips sending anything when pixels are unchanged.
-- **`blob:` & WebGL compatible:** Never intercepts in-memory `blob:` URLs (used by HTML5 RDP/VNC clients to decode image tiles), preserves WebGL drawing buffers automatically, and pauses server-side image blocking while an active streaming `<canvas>` is on screen.
+| Tier | Mode | Backend Load | When Selected Automatically (`streamMode: 'auto'`) |
+|---|---|---|---|
+| **0** | `dom` | `0` video / `0 B/s` idle | Every regular HTML/CSS page without an active streaming `<canvas>` |
+| **1** | `native-iframe` | **0% CPU / 0 B/s** (100% client) | Streaming URL allows framing (no `X-Frame-Options` / restrictive `frame-ancestors`) and needs no server-only `HttpOnly` cookies |
+| **2** | `server-webrtc` | Low (direct Chromium WebRTC, **0% Node encoding**) | Framing is blocked or session requires server `HttpOnly` cookies, and peer-to-peer WebRTC connects within 3 seconds (`canvas.captureStream()`) |
+| **3** | `server-canvas` | Moderate (WebP/GPU over WebSocket, `0 B/s` idle) | Automatic fallback if corporate firewall blocks UDP/WebRTC, canvas uses `OffscreenCanvas`/tainted source, or `streamMode: 'server-canvas'` is set |
+
+Every server-backed tier includes:
+- **`blob:` & WebGL compatibility:** Never intercepts in-memory `blob:` URLs (used by HTML5 RDP/VNC clients to decode tiles), preserves WebGL drawing buffers automatically, and pauses server-side image blocking while an active streaming `<canvas>` is on screen.
 - **Full remote-desktop input on `<canvas>`:** Clicking a `<canvas>` focuses it and forwards `mousedown`, `mouseup`, `mousemove`, right-click, `wheel`, and full keyboard input with modifier keys (`Ctrl`, `Shift`, `Alt`, `Meta`) using normalized coordinates so scaled desktop and mobile screens click the exact target pixel.
 
 ```ts
-// Tune or disable live `<canvas>` streaming globally on the server
+// Server: automatic client offload with optional STUN/TURN or per-URL override
 const bib = createBibServer({
-  canvasStreamFps: 12, // 0 disables live canvas streaming (DOM snapshots only)
-  canvasQuality: 0.75, // WebP/JPEG quality (0.1 - 1.0)
+  streamMode: 'auto', // 'auto' | 'client' | 'server' | 'server-webrtc' | 'server-canvas' | 'off'
+  streamIceServers: [{ urls: 'stun:stun.l.google.com:19302' }], // optional for cloud deployments
+  shouldOffloadStream({ url, canNativeIframe }) {
+    if (url.includes('legacy-rdp.internal')) return 'server-canvas';
+    return canNativeIframe ? 'client' : 'auto';
+  },
 });
+```
+
+```tsx
+// React: observe active tier or override per viewport
+<BibViewport
+  url="https://portal.company.internal/"
+  streamMode="auto"
+  onStreamModeChange={({ mode, reason }) => {
+    console.log('Active stream tier:', mode, reason);
+  }}
+/>
 ```
 
 ## Reconnection and Fault Tolerance
@@ -475,6 +496,9 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `locale` | `string` | `'en-US'` | Browser locale |
 | `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
 | `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for HTTP images on server Chromium (`blob:`/`data:` always allowed; auto-paused during active `<canvas>` streaming) |
+| `streamMode` | `'auto' \| 'client' \| 'server' \| 'server-webrtc' \| 'server-canvas' \| 'off'` | `'auto'` | 4-tier offload cascade (`native-iframe` -> `server-webrtc` -> `server-canvas`) for pages with active large `<canvas>` streams |
+| `streamIceServers` | `BibIceServer[]` | `[]` | Optional STUN/TURN ICE servers for `server-webrtc` (empty array works on localhost/LAN) |
+| `shouldOffloadStream` | `(info) => BibStreamModePreference \| void \| Promise<...>` | `undefined` | Optional per-URL hook to override `streamMode` dynamically |
 | `canvasStreamFps` | `number` | `12` | Adaptive target FPS for live `<canvas>` streaming (`0` disables; active only when a large `<canvas>` is on screen) |
 | `canvasQuality` | `number` | `0.75` | WebP/JPEG encoding quality (`0.1`–`1.0`) for streamed `<canvas>` frames |
 | `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | `'same-page'` | How new-tab redirects (`target="_blank"`, `window.open`) are handled |
@@ -511,6 +535,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `sessionId` | `string` | `''` | Optional session ID to attach or resume |
 | `blockServerMedia` | `boolean` | server default | Override server media blocking on connect |
 | `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | server default | Override server new-tab / popup handling policy on connect |
+| `streamMode` | `BibStreamModePreference` | server default | Override streaming offload strategy (`'auto'`, `'client'`, `'server'`, `'server-webrtc'`, `'server-canvas'`, `'off'`) |
 | `canvasStreamFps` | `number` | server default | Override target FPS for adaptive live `<canvas>` streaming (`0` disables) |
 | `canvasQuality` | `number` | server default | Override WebP/JPEG encoding quality (`0.1`–`1.0`) for `<canvas>` frames |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
@@ -523,15 +548,15 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 #### `BibClient` methods & properties
 
 - **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
-- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy?, canvasStreamFps?, canvasQuality? })`
+- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, canvasStreamFps?, canvasQuality? })`
 - **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
-- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
-- **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `resumedCount`, `stats`.
+- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stream_mode'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
+- **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `streamMode`, `resumedCount`, `stats`.
 
 ### `bib/react`
 
-- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onPopup`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
-- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, resumedCount, stats, error, navigate, back, forward, reload, resize, setOptions, exportContext, importContext, connect, disconnect, destroy, getClient }`.
+- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onPopup`, `onStreamModeChange`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
+- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, activeStreamMode, resumedCount, stats, error, navigate, back, forward, reload, resize, setOptions, exportContext, importContext, connect, disconnect, destroy, getClient }`.
 
 ### `bib/protocol`
 

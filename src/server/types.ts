@@ -1,6 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { BibPopupPolicy, PortableUserContext } from '../protocol/index.js';
+import type {
+  BibActiveStreamMode,
+  BibIceServer,
+  BibPopupPolicy,
+  BibStreamModePreference,
+  PortableUserContext,
+} from '../protocol/index.js';
 
 /**
  * Minimal structural subset of Node's `http.Server` / `https.Server` accepted
@@ -41,6 +47,7 @@ export type BibSessionLifecycleEvent =
   | { type: 'disconnected'; sessionId: string; graceMs: number }
   | { type: 'navigated'; sessionId: string; url: string }
   | { type: 'popup'; sessionId: string; url: string; policy: BibPopupPolicy; adopted: boolean }
+  | { type: 'stream_mode'; sessionId: string; mode: BibActiveStreamMode; url?: string; reason?: string }
   | { type: 'context_exported'; sessionId: string; cookieCount: number; originCount: number }
   | { type: 'context_imported'; sessionId: string; cookieCount: number; originCount: number }
   | { type: 'destroyed'; sessionId: string; reason: 'client' | 'grace_expired' | 'idle' | 'api' | 'shutdown' };
@@ -74,6 +81,33 @@ export interface BibServerOptions {
    * fetches regular page assets directly via `assetPath`.
    */
   blockServerMedia?: boolean;
+  /**
+   * Controls how live `<canvas>` streaming pages are handled:
+   * - `'auto'` (default): `native-iframe` (100% client offload when embeddable &
+   *   no server-only `HttpOnly` cookies) -> `server-webrtc` (direct Chromium WebRTC)
+   *   -> `server-canvas` (WebP/GPU over WebSocket).
+   * - `'client'`, `'server'`, `'server-webrtc'`, `'server-canvas'`, or `'off'`.
+   *
+   * Regular HTML pages always stay in `'dom'` mode (`0 B/s` idle).
+   */
+  streamMode?: BibStreamModePreference;
+  /**
+   * Optional ICE servers (STUN/TURN) used when `server-webrtc` establishes a
+   * peer connection between server Chromium and the client browser. Defaults to
+   * `[]` (works directly on localhost and LAN without external STUN servers).
+   */
+  streamIceServers?: BibIceServer[];
+  /**
+   * Optional hook invoked before choosing a streaming tier for a page that
+   * renders a large `<canvas>`. Return a `BibStreamModePreference` to override
+   * the session's `streamMode` for that specific URL.
+   */
+  shouldOffloadStream?: (info: {
+    sessionId: string;
+    url: string;
+    canNativeIframe: boolean;
+    hasHttpOnlyCookies: boolean;
+  }) => BibStreamModePreference | void | Promise<BibStreamModePreference | void>;
   /**
    * Target frames-per-second for adaptive `<canvas>` live streaming (such as
    * HTML5 RDP/VNC/Guacamole Windows remote desktops). Activates automatically

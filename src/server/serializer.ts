@@ -16,6 +16,8 @@ export interface SerializedFrameResult {
   nodeCount: number;
   /** `true` when this frame or any nested child frame contains a large `<canvas>` eligible for live streaming. */
   hasStreamCanvas: boolean;
+  /** Primary large `<canvas>` locator (`frameKey` + `bibId`) when `hasStreamCanvas` is `true`. */
+  primaryStreamCanvas?: { frameKey: string; bibId: string; width: number; height: number };
 }
 
 export interface SerializeFrameConfig {
@@ -55,6 +57,7 @@ export async function serializeFrameRecursive(
   // when cloning the parent frame's <iframe> elements.
   const childSerialized = new Map<string, { html: string; frameKey: string }>();
   let childHasStreamCanvas = false;
+  let childPrimaryStreamCanvas: { frameKey: string; bibId: string; width: number; height: number } | undefined;
   if (depth < maxDepth) {
     const children = frame.childFrames();
     for (let idx = 0; idx < children.length; idx++) {
@@ -80,7 +83,12 @@ export async function serializeFrameRecursive(
           marker
         );
         const sub = await serializeFrameRecursive(child, config, frameIdMap, depth + 1, childKey);
-        if (sub.hasStreamCanvas) childHasStreamCanvas = true;
+        if (sub.hasStreamCanvas) {
+          childHasStreamCanvas = true;
+          if (!childPrimaryStreamCanvas && sub.primaryStreamCanvas) {
+            childPrimaryStreamCanvas = sub.primaryStreamCanvas;
+          }
+        }
         childSerialized.set(marker, { html: sub.fullDocumentHtml, frameKey: childKey });
       } catch {
         // Child frame may be detached or mid-navigation; skip safely
@@ -170,6 +178,7 @@ export async function serializeFrameRecursive(
 
       const nodeCount = assignIdsInRoot(document);
       let hasStreamCanvas = false;
+      let primaryStreamCanvas: { frameKey: string; bibId: string; width: number; height: number } | undefined;
 
       // Extract active stylesheets in exact document cascade order
       const styles: Array<{ key: string; kind: 'style' | 'link'; content: string; media?: string }> = [];
@@ -346,6 +355,13 @@ export async function serializeFrameRecursive(
           if (cw > 0 && ch > 0) {
             if ((cw >= 200 && ch >= 150) || cw * ch >= 30_000) {
               hasStreamCanvas = true;
+              const bibId = srcEl.getAttribute('data-bib-id');
+              if (
+                bibId &&
+                (!primaryStreamCanvas || cw * ch > primaryStreamCanvas.width * primaryStreamCanvas.height)
+              ) {
+                primaryStreamCanvas = { frameKey: fKey, bibId, width: cw, height: ch };
+              }
             }
             try {
               const maxW = 1600;
@@ -643,6 +659,7 @@ export async function serializeFrameRecursive(
         fullDocumentHtml,
         nodeCount,
         hasStreamCanvas,
+        primaryStreamCanvas,
       };
     },
     { frameKey, sid: config.sessionId, assetPath: config.assetPath, childMap: childObj, canvasQuality: quality }
@@ -651,5 +668,6 @@ export async function serializeFrameRecursive(
   return {
     ...res,
     hasStreamCanvas: res.hasStreamCanvas || childHasStreamCanvas,
+    primaryStreamCanvas: res.primaryStreamCanvas ?? childPrimaryStreamCanvas,
   };
 }
