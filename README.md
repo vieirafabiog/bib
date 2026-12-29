@@ -115,15 +115,15 @@ flowchart LR
 
 ## Package Entrypoints
 
-`bib` ships as a single package with strict subpath isolation (ESM, CJS, and TypeScript declarations):
+`bib-browser` ships as a single package with strict subpath isolation (ESM, CJS, and TypeScript declarations):
 
 | Entrypoint | Runtime | Exports |
 |---|---|---|
-| `bib` | Browser / Shared | Re-exports `bib/protocol` and `bib/client` (never imports `node:*` or `playwright-core`) |
-| `bib/protocol` | Shared | Wire message types, `PortableUserContext` schema and validation helpers |
-| `bib/server` | Node.js >= 18.18 | `createBibServer`, RFC 6455 framing utilities, CSS URL rewriter, server types |
-| `bib/client` | Browser | `BibClient`, `reconcileHeadStyles`, `morphChildren`, `morphNode`, `attachMirrorEventBridge` |
-| `bib/react` | React 18 / 19 | `<BibViewport />`, `useBib`, and React prop/handle types |
+| `bib-browser` | Browser / Shared | Re-exports `bib-browser/protocol` and `bib-browser/client` (never imports `node:*` or `playwright-core`) |
+| `bib-browser/protocol` | Shared | `BIB_PROTOCOL_VERSION`, `PortableUserContext` helpers (`createEmptyContext`, `isValidPortableContext`, `serializeContext`, `parseContext`, `summarizeContext`), `isServerMessage`, `isClientMessage`, and wire types |
+| `bib-browser/server` | Node.js >= 18.18 | `createBibServer`, `rewriteCssUrls`, RFC 6455 framing utilities (`computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `WS_OPCODE`), and server types |
+| `bib-browser/client` | Browser | `BibClient`, `reconcileHeadStyles`, `morphChildren`, `morphNode`, `hydrateNewSubtree`, `applyForceDarkStyle`, `paintCanvasFrame`, `findCanvasByFrameAndId`, `attachMirrorEventBridge` |
+| `bib-browser/react` | React 18 / 19 | `<BibViewport />`, `useBib`, `BibViewportHandle`, `BibViewportProps`, `UseBibOptions`, `UseBibResult` |
 
 `playwright-core` and `react` are **optional peer dependencies**:
 - Backend projects need `playwright-core` (and Chromium installed via `npx playwright install chromium` or a system Chrome binary).
@@ -429,20 +429,62 @@ const bib = createBibServer({
 
 1. **Native `colorScheme` (`'light' | 'dark' | 'no-preference'`)**: Emulates `prefers-color-scheme` on that session's Chromium pages so modern sites switch to their official dark theme.
 2. **Zero-server-cost `forceDark` (`boolean`)**: Injects a lightweight smart inversion stylesheet directly inside the client mirror `<iframe>` (and counter-inverts `<img>`, `<video>`, `<picture>`, and `<canvas>` across top-level and nested frames so photos and media keep their natural colors). Toggles in `0 ms` with zero server CPU/RAM overhead.
-3. **Direct mirror document access (`getDocument()`)**: Returns the live mirrored `Document` so you can plug in custom CSS or a client-side library such as [`darkreader`](https://www.npmjs.com/package/darkreader) on a single tab.
+3. **Full dynamic dark mode with [`darkreader`](https://www.npmjs.com/package/darkreader) via `getDocument()`**: For extension-grade dark mode that analyzes every CSS rule, preserves already-dark headers/sidebars, and keeps brand colors natural (instead of inverting pixels), inject `darkreader` strictly inside the mirrored `<iframe>`'s `Document` (and nested `iframe[data-bib-frame-key]` documents). `bib`'s DOM morpher automatically preserves `data-darkreader-*` attributes and `<style class="darkreader">` tags across live snapshots.
 
 ```tsx
+// Option 1 & 2: Built-in primitives
 <BibViewport
   ref={ref}
   url="https://erp.company.internal/"
-  colorScheme={isDark ? 'dark' : 'light'}
-  forceDark={forceDark}
+  colorScheme={useNativeDark ? 'dark' : 'light'}
+  forceDark={useFastInvert}
 />
 
-// Or toggle instantaneously on a single viewport:
+// Toggle instantaneously on a single viewport:
 ref.current?.setForceDark(true);
-const mirrorDoc = ref.current?.getDocument();
 ```
+
+### Pluggable Dark Reader recipe (client-side, per tab, 0 server cost)
+
+Because the mirrored viewport runs inside an `about:srcdoc` `<iframe>`, inject `darkreader/darkreader.js` into `doc.defaultView` (so it never touches your host React app) and pass a `setFetchMethod` wrapper that resolves relative `/__bib_asset__?...` URLs against `window.location.href`:
+
+```ts
+import darkReaderSource from 'darkreader/darkreader.js?raw';
+
+export function enableBibDarkReader(rootDoc: Document, enabled: boolean) {
+  const applyToDoc = (doc: Document) => {
+    const win = doc.defaultView as (Window & { DarkReader?: any }) | null;
+    if (!win || !doc.head) return;
+
+    if (enabled) {
+      if (!win.DarkReader) {
+        const script = doc.createElement('script');
+        script.setAttribute('data-bib-darkreader-lib', '1');
+        script.textContent = darkReaderSource;
+        doc.head.appendChild(script);
+      }
+      win.DarkReader?.setFetchMethod((url: string) =>
+        window.fetch(new URL(url, window.location.href).href)
+      );
+      if (!win.DarkReader?.isEnabled()) {
+        win.DarkReader?.enable({ brightness: 100, contrast: 95, sepia: 0 });
+      }
+    } else if (win.DarkReader?.isEnabled()) {
+      win.DarkReader.disable();
+    }
+
+    // Propagate into nested mirrored iframes (e.g. micro-frontends / ERPs)
+    doc.querySelectorAll('iframe[data-bib-frame-key]').forEach((ifr) => {
+      const childDoc = (ifr as HTMLIFrameElement).contentDocument;
+      if (childDoc?.head && childDoc.body) applyToDoc(childDoc);
+    });
+  };
+
+  applyToDoc(rootDoc);
+}
+```
+
+> **Tip:** Avoid enabling both `colorScheme="dark"` and `forceDark={true}` (or Dark Reader) simultaneously on a site that already has native dark mode.
 
 ## Reconnection and Fault Tolerance
 
@@ -535,17 +577,42 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `validateUrl` | `(url, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional URL allow/deny policy (SSRF protection) |
 | `resolveInitialContext` | `(req, sessionId) => PortableUserContext \| null \| Promise<...>` | `undefined` | Pre-hydrates new sessions with a stored `PortableUserContext` |
 | `onPopup` | `(info: { sessionId, url, policy }) => BibPopupPolicy \| void \| Promise<...>` | `undefined` | Optional hook to inspect or override `popupPolicy` per new-tab URL |
-| `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `popup`, `context_exported`, `context_imported`, `destroyed` |
+| `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `popup`, `stream_mode`, `context_exported`, `context_imported`, `destroyed` |
 
-#### `BibServer` methods
+#### `UpgradeAuthResult` (returned by `authorizeUpgrade`)
 
+Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; statusCode?: number; reason?: string }`. Supplying `sessionId` lets your backend pin or override the client's `?sid=` query parameter.
+
+#### `BibSessionLifecycleEvent` (passed to `onSessionEvent`)
+
+| `type` | Fields |
+|---|---|
+| `'created'` | `{ sessionId }` |
+| `'resumed'` | `{ sessionId }` |
+| `'disconnected'` | `{ sessionId, graceMs }` |
+| `'navigated'` | `{ sessionId, url }` |
+| `'popup'` | `{ sessionId, url, policy, adopted }` |
+| `'stream_mode'` | `{ sessionId, mode, url?, reason? }` |
+| `'context_exported'` | `{ sessionId, cookieCount, originCount }` |
+| `'context_imported'` | `{ sessionId, cookieCount, originCount }` |
+| `'destroyed'` | `{ sessionId, reason: 'client' \| 'grace_expired' \| 'idle' \| 'api' \| 'shutdown' }` |
+
+#### `BibServer` properties & methods
+
+- `server.wsPath` / `server.assetPath` — Resolved WebSocket and asset proxy paths.
 - `server.attach(httpServer)` — Attaches both HTTP asset proxying (ahead of existing Express/Fastify listeners) and WebSocket upgrade handling. Returns a `detach()` function.
 - `server.handleHttpRequest(req, res)` — Returns `Promise<boolean>` (`true` if handled).
 - `server.handleUpgrade(req, socket)` — Returns `boolean` (`true` if handled).
 - `server.exportSessionContext(sessionId)` — Exports a live session's `PortableUserContext` directly on the server.
 - `server.destroySession(sessionId)` — Immediately closes and removes a session.
-- `server.getStats()` — Returns `{ activeSessions, connectedSessions, disconnectedGraceSessions, browserConnected }`.
+- `server.getStats()` — Returns `BibServerStats`: `{ activeSessions, connectedSessions, disconnectedGraceSessions, browserConnected }`.
 - `server.close()` — Destroys all active sessions, stops timers, and shuts down Chromium.
+
+#### Additional `bib-browser/server` utility exports
+
+- `BIB_PROTOCOL_VERSION`
+- `rewriteCssUrls(cssText, baseUrl, assetPrefix, sessionId)` — Rewrites `url(...)` and `@import` references in CSS stylesheets to route through the authenticated asset proxy.
+- `computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `WS_OPCODE` — Zero-dependency RFC 6455 WebSocket framing primitives.
 
 ### `bib/client`
 
@@ -571,27 +638,81 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `heartbeatTimeoutMs` | `number` | `10_000` | Pong timeout before forcing reconnect |
 | `WebSocket` | `typeof WebSocket` | `globalThis.WebSocket` | Custom WebSocket constructor (e.g. for tests) |
 
-#### `BibClient` methods & properties
+#### `BibClient` methods
 
-- **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
-- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setForceDark(enabled)`, `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, colorScheme?, forceDark?, canvasStreamFps?, canvasQuality? })`, `getDocument()`
-- **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
-- **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stream_mode'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
+- **Lifecycle**:
+  - `mount(container: HTMLElement): this` — Mounts the bare sandboxed mirror `<iframe>` and connects.
+  - `unmount(): void` — Detaches the DOM `<iframe>` without destroying the server session.
+  - `connect(sessionId?: string): void` — Opens or resumes a WebSocket connection.
+  - `disconnect(options?: { keepSessionAlive?: boolean; autoReconnect?: boolean }): void` — Closes the WebSocket transport (keeps server session alive inside grace window by default).
+  - `destroy(): void` — Permanently destroys the client, terminates the remote session, and clears listeners/timers.
+- **Navigation & Viewport**:
+  - `navigate(url: string): void`
+  - `back(): void` / `forward(): void` / `reload(): void`
+  - `resize(width: number, height: number): void` (also driven automatically by `ResizeObserver`)
+  - `setForceDark(enabled: boolean): void` — Instant `0 ms` client-side toggle.
+  - `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, colorScheme?, forceDark?, canvasStreamFps?, canvasQuality? }): void`
+  - `getDocument(): Document | null` — Returns the live mirrored `<iframe>`'s `Document` for custom CSS or `darkreader` integration.
+- **Context Persistence**:
+  - `exportContext(timeoutMs = 10_000): Promise<PortableUserContext | null>`
+  - `importContext(context: PortableUserContext, options?: { navigateToLastUrl?: boolean; freshSession?: boolean; timeoutMs?: number }): Promise<boolean>`
 - **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `streamMode`, `forceDark`, `resumedCount`, `stats`.
+
+#### `BibClient` events (`client.on(event, listener)`)
+
+Returns an unsubscribe function `() => void`.
+
+| Event | Payload | Description |
+|---|---|---|
+| `'status'` | `{ status: BibConnectionStatus; attempt?: number }` | Connection lifecycle change (`idle`, `connecting`, `ready`, `reconnecting`, `closed`, `error`) |
+| `'ready'` | `{ sessionId: string; resumed: boolean; url?: string }` | Session ready or transparently resumed after a drop |
+| `'navigate'` | `{ url: string }` | Top-level navigation started |
+| `'load'` | `{ url: string; title: string; isNavigation: boolean }` | Snapshot applied to the mirror viewport |
+| `'history'` | `{ canGoBack: boolean; canGoForward: boolean }` | Navigation history state updated |
+| `'popup'` | `{ url: string; policy: BibPopupPolicy; adopted: boolean }` | New tab / popup triggered by remote page |
+| `'stream_mode'` | `{ mode: BibActiveStreamMode; url?: string; reason?: string }` | Active tier changed (`dom`, `native-iframe`, `server-webrtc`, `server-canvas`) |
+| `'stats'` | `{ bytes, nodeCount, serializeMs, updates, mediaBlockedCount }` | Per-snapshot performance telemetry |
+| `'download'` | `{ filename: string; url: string }` | Remote page triggered a file download |
+| `'context'` | `{ action: 'exported' \| 'imported'; cookieCount; originCount; context?; ok? }` | Context export/import completion |
+| `'log'` | `{ level: 'info' \| 'warn' \| 'error'; message: string }` | Diagnostic messages (reconnection, fallbacks, etc.) |
+| `'error'` | `{ code?: string; message: string }` | Server or transport error |
+
+#### Low-level `bib-browser/client` exports
+
+For advanced custom renderers, `bib-browser/client` also exports: `reconcileHeadStyles`, `morphChildren`, `morphNode`, `hydrateNewSubtree`, `applyForceDarkStyle`, `paintCanvasFrame`, `findCanvasByFrameAndId`, and `attachMirrorEventBridge`.
 
 ### `bib/react`
 
-- **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onPopup`, `onStreamModeChange`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
-- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, activeStreamMode, forceDark, resumedCount, stats, error, navigate, back, forward, reload, resize, setForceDark, setOptions, getDocument, exportContext, importContext, connect, disconnect, destroy, getClient }`.
+#### `<BibViewport />` props (`BibViewportProps`)
+
+Renders a single bare `<div>` (`width: 100%; height: 100%`) with zero UI chrome:
+
+- **Layout & Navigation**: `url` (reactive — changing this prop navigates automatically), `className`, `style`, `id`
+- **All `BibClientOptions` (except `initialUrl`)**: `endpoint`, `initialContext`, `sessionId`, `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `canvasStreamFps`, `canvasQuality`, `autoReconnect`, `reconnectBaseDelayMs`, `reconnectMaxDelayMs`, `heartbeatIntervalMs`, `heartbeatTimeoutMs`, `WebSocket`. Changing `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `canvasStreamFps`, or `canvasQuality` updates the live session dynamically without reconnecting.
+- **Callbacks**: `onStatusChange(status, attempt?)`, `onReady(payload)`, `onUrlChange(url)`, `onTitleChange(title)`, `onLoad(payload)`, `onHistoryChange(canGoBack, canGoForward)`, `onStats(stats)`, `onPopup(popup)`, `onStreamModeChange(event)`, `onDownload(download)`, `onContext(event)`, `onLog(level, message)`, `onError(error)`.
+
+#### `BibViewportHandle` (`ref.current`)
+
+Exposes all imperative controls: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setForceDark(enabled)`, `setOptions(opts)`, `getDocument()`, `exportContext(timeoutMs?)`, `importContext(context, options?)`, `connect(sessionId?)`, `disconnect(options?)`, `destroy()`, and `getClient()`.
+
+#### `useBib(options?: UseBibOptions): UseBibResult`
+
+Accepts all `BibClientOptions` plus callbacks (`onStatusChange`, `onReady`, `onNavigate`, `onLoad`, `onHistoryChange`, `onStats`, `onPopup`, `onStreamModeChange`, `onDownload`, `onContext`, `onLog`, `onError`) and returns:
+
+- **Ref**: `containerRef` — attach to any empty container `<div>`.
+- **Reactive state**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `activeStreamMode`, `forceDark`, `resumedCount`, `stats`, `error`.
+- **Actions**: `navigate`, `back`, `forward`, `reload`, `resize`, `setForceDark`, `setOptions`, `getDocument`, `exportContext`, `importContext`, `connect`, `disconnect`, `destroy`, `getClient`.
 
 ### `bib/protocol`
 
 - `BIB_PROTOCOL_VERSION` (`1`)
-- `createEmptyContext(lastUrl?)`
-- `isValidPortableContext(value)`
-- `serializeContext(context)` / `parseContext(raw)`
-- `summarizeContext(context)`
-- `isServerMessage(value)` / `isClientMessage(value)`
+- `createEmptyContext(lastUrl?: string): PortableUserContext`
+- `isValidPortableContext(value: unknown): value is PortableUserContext`
+- `serializeContext(context: PortableUserContext): string`
+- `parseContext(raw: string): PortableUserContext`
+- `summarizeContext(context: PortableUserContext): PortableContextSummary` (`{ exportedAt, lastUrl?, cookieCount, localStorageOriginCount, sessionStorageOriginCount }`)
+- `isServerMessage(value: unknown)` / `isClientMessage(value: unknown)`
+- Shared types: `PortableUserContext`, `PortableCookie`, `PortableOriginStorage`, `PortableStorageState`, `BibConnectionStatus`, `BibColorScheme`, `BibPopupPolicy`, `BibPopupEvent`, `BibStreamModePreference`, `BibActiveStreamMode`, `BibStreamModeEvent`, `BibIceServer`, `BibStreamStats`, `BibDownloadEvent`, `BibLogLevel`, `SerializedStyleEntry`, `ClientToServerMessage`, `ServerToClientMessage`.
 
 ## Supported Web Features and Known Limitations
 

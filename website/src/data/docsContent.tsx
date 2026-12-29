@@ -388,6 +388,21 @@ client.destroy();`}
                 <td>The remote page triggered a file download</td>
               </tr>
               <tr>
+                <td><code>stats</code></td>
+                <td><code>{'{ bytes, nodeCount, serializeMs, updates, mediaBlockedCount }'}</code></td>
+                <td>Per-snapshot telemetry emitted after each DOM/CSS update</td>
+              </tr>
+              <tr>
+                <td><code>context</code></td>
+                <td><code>{'{ action, cookieCount, originCount, context?, ok? }'}</code></td>
+                <td>A <code>PortableUserContext</code> export or import finished</td>
+              </tr>
+              <tr>
+                <td><code>log</code></td>
+                <td><code>{'{ level, message }'}</code></td>
+                <td>Diagnostic client logs (reconnection attempts, stream fallbacks)</td>
+              </tr>
+              <tr>
                 <td><code>error</code></td>
                 <td><code>{'{ code?, message }'}</code></td>
                 <td>Server rejected a URL, context payload, or session init</td>
@@ -661,6 +676,106 @@ if (saved) {
     ),
   },
   {
+    id: 'dark-mode',
+    group: 'Guides',
+    title: 'Dark Mode & Custom Styling',
+    lead: 'Enable native dark mode, zero-dependency inversion, or full Dark Reader theming on individual tabs.',
+    keywords: 'dark mode theme colorScheme forceDark darkreader getDocument custom css styling',
+    render: () => (
+      <>
+        <p>
+          <code>bib-browser</code> ships with zero built-in theme UI so you stay in full control of
+          your application&apos;s appearance. It gives you three per-viewport primitives — all
+          scoped strictly to a single tab without affecting other users or sessions:
+        </p>
+        <ol>
+          <li>
+            <strong>Native <code>colorScheme</code> (<code>&apos;light&apos; | &apos;dark&apos; | &apos;no-preference&apos;</code>):</strong>{' '}
+            Emulates <code>prefers-color-scheme</code> on that session&apos;s Chromium pages so
+            modern sites switch to their official dark theme.
+          </li>
+          <li>
+            <strong>Zero-dependency <code>forceDark</code> (<code>boolean</code>):</strong> Injects
+            a lightweight smart inversion stylesheet inside the client mirror <code>&lt;iframe&gt;</code>{' '}
+            (and counter-inverts <code>&lt;img&gt;</code>, <code>&lt;video&gt;</code>,{' '}
+            <code>&lt;picture&gt;</code>, and <code>&lt;canvas&gt;</code> across top-level and
+            nested frames). Toggles in <code>0 ms</code> with zero server cost.
+          </li>
+          <li>
+            <strong>Extension-grade dynamic dark mode with <code>darkreader</code> via <code>getDocument()</code>:</strong>{' '}
+            Analyzes every CSS rule, preserves already-dark sidebars/headers, and keeps brand colors
+            natural — running 100% client-side inside the mirrored viewport.
+          </li>
+        </ol>
+
+        <h2>Built-in colorScheme &amp; forceDark</h2>
+        <CodeBlock
+          label="DarkToggle.tsx"
+          code={`<BibViewport
+  ref={ref}
+  url="https://erp.company.internal/"
+  colorScheme={useNativeDark ? 'dark' : 'light'}
+  forceDark={useFastInvert}
+/>
+
+// Or toggle instantaneously on a single viewport:
+ref.current?.setForceDark(true);`}
+        />
+
+        <h2>Full dynamic dark mode with Dark Reader (per tab, 0 server cost)</h2>
+        <p>
+          Because the mirrored viewport renders inside an <code>about:srcdoc</code>{' '}
+          <code>&lt;iframe&gt;</code>, load <code>darkreader/darkreader.js</code> into{' '}
+          <code>doc.defaultView</code> (so it never touches your host app) and configure{' '}
+          <code>setFetchMethod</code> so relative <code>/__bib_asset__?...</code> stylesheets
+          resolve against your host origin. <code>bib</code>&apos;s DOM morpher automatically
+          preserves <code>data-darkreader-*</code> attributes and{' '}
+          <code>&lt;style class=&quot;darkreader&quot;&gt;</code> tags across live updates.
+        </p>
+        <CodeBlock
+          label="darkReaderBridge.ts"
+          code={`import darkReaderSource from 'darkreader/darkreader.js?raw';
+
+export function enableBibDarkReader(rootDoc: Document, enabled: boolean) {
+  const applyToDoc = (doc: Document) => {
+    const win = doc.defaultView as (Window & { DarkReader?: any }) | null;
+    if (!win || !doc.head) return;
+
+    if (enabled) {
+      if (!win.DarkReader) {
+        const script = doc.createElement('script');
+        script.setAttribute('data-bib-darkreader-lib', '1');
+        script.textContent = darkReaderSource;
+        doc.head.appendChild(script);
+      }
+      win.DarkReader?.setFetchMethod((url: string) =>
+        window.fetch(new URL(url, window.location.href).href)
+      );
+      if (!win.DarkReader?.isEnabled()) {
+        win.DarkReader?.enable({ brightness: 100, contrast: 95, sepia: 0 });
+      }
+    } else if (win.DarkReader?.isEnabled()) {
+      win.DarkReader.disable();
+    }
+
+    // Propagate into nested mirrored iframes (micro-frontends, ERPs)
+    doc.querySelectorAll('iframe[data-bib-frame-key]').forEach((ifr) => {
+      const childDoc = (ifr as HTMLIFrameElement).contentDocument;
+      if (childDoc?.head && childDoc.body) applyToDoc(childDoc);
+    });
+  };
+
+  applyToDoc(rootDoc);
+}`}
+        />
+        <div className="callout">
+          Avoid enabling <code>colorScheme=&quot;dark&quot;</code> and <code>forceDark</code> (or
+          Dark Reader) at the same time on a site that already has native dark mode.
+        </div>
+      </>
+    ),
+  },
+  {
     id: 'reconnection',
     group: 'Guides',
     title: 'Reconnection & Reliability',
@@ -751,7 +866,7 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
 });`}
         />
 
-        <h2>bib/server — createBibServer(options)</h2>
+        <h2>bib-browser/server — createBibServer(options)</h2>
         <div className="table-wrap">
           <table>
             <thead>
@@ -765,26 +880,44 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>wsPath</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>WebSocket upgrade path</td></tr>
               <tr><td><code>assetPath</code></td><td><code>&apos;/__bib_asset__&apos;</code></td><td>Authenticated asset streaming path</td></tr>
               <tr><td><code>executablePath</code></td><td>auto</td><td>Custom Chrome/Chromium binary path</td></tr>
+              <tr><td><code>launchArgs</code></td><td><code>[]</code></td><td>Extra CLI flags appended to Chromium launch arguments</td></tr>
+              <tr><td><code>headless</code></td><td><code>true</code></td><td>Run server Chromium in headless mode</td></tr>
+              <tr><td><code>defaultViewport</code></td><td><code>1280x800</code></td><td>Initial <code>{'{ width, height }'}</code> assigned to new sessions</td></tr>
+              <tr><td><code>locale</code></td><td><code>&apos;en-US&apos;</code></td><td>Browser locale sent via <code>Accept-Language</code> and <code>navigator.language</code></td></tr>
+              <tr><td><code>colorScheme</code></td><td>browser default</td><td>Initial <code>prefers-color-scheme</code> (<code>&apos;light&apos;</code>, <code>&apos;dark&apos;</code>, <code>&apos;no-preference&apos;</code>)</td></tr>
+              <tr><td><code>userAgent</code></td><td>Chrome 131 UA</td><td>Custom User-Agent for remote pages and <code>/__bib_asset__</code></td></tr>
               <tr><td><code>blockServerMedia</code></td><td><code>true</code></td><td>Skip fonts/media &amp; use 1x1 PNG for HTTP images on server (auto-paused on active canvas streams)</td></tr>
-              <tr><td><code>streamMode</code></td><td><code>&apos;auto&apos;</code></td><td>4-tier offload strategy (<code>native-iframe</code> &rarr; <code>server-webrtc</code> &rarr; <code>server-canvas</code>)</td></tr>
+              <tr><td><code>streamMode</code></td><td><code>&apos;auto&apos;</code></td><td>4-tier offload strategy (<code>&apos;auto&apos;</code>, <code>&apos;client&apos;</code>, <code>&apos;server&apos;</code>, <code>&apos;server-webrtc&apos;</code>, <code>&apos;server-canvas&apos;</code>, <code>&apos;off&apos;</code>)</td></tr>
               <tr><td><code>streamIceServers</code></td><td><code>[]</code></td><td>Optional STUN/TURN ICE servers for <code>server-webrtc</code></td></tr>
-              <tr><td><code>shouldOffloadStream</code></td><td>—</td><td>Optional per-URL hook to override <code>streamMode</code></td></tr>
+              <tr><td><code>shouldOffloadStream</code></td><td>—</td><td>Optional per-URL hook to override <code>streamMode</code> dynamically</td></tr>
               <tr><td><code>canvasStreamFps</code></td><td><code>12</code></td><td>Target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
               <tr><td><code>canvasQuality</code></td><td><code>0.75</code></td><td>WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>popupPolicy</code></td><td><code>&apos;same-page&apos;</code></td><td>How new-tab redirects (<code>target=&quot;_blank&quot;</code>, <code>window.open</code>) are handled</td></tr>
+              <tr><td><code>onPopup</code></td><td>—</td><td>Optional per-URL override hook for new-tab / popup requests</td></tr>
               <tr><td><code>disconnectGraceMs</code></td><td><code>120000</code></td><td>Time (ms) to keep session alive on WS drop</td></tr>
               <tr><td><code>idleTimeoutMs</code></td><td><code>1800000</code></td><td>Inactivity reaper timeout in ms (<code>0</code> disables)</td></tr>
               <tr><td><code>maxSessions</code></td><td><code>50</code></td><td>Maximum concurrent Chromium contexts</td></tr>
-              <tr><td><code>authorizeUpgrade</code></td><td>—</td><td>Auth gate run before accepting a WS upgrade</td></tr>
-              <tr><td><code>validateUrl</code></td><td>—</td><td>URL allow/deny policy for navigations &amp; assets</td></tr>
-              <tr><td><code>resolveInitialContext</code></td><td>—</td><td>Pre-hydrate new sessions with saved user context</td></tr>
-              <tr><td><code>onPopup</code></td><td>—</td><td>Optional per-URL override hook for new-tab / popup requests</td></tr>
-              <tr><td><code>onSessionEvent</code></td><td>—</td><td>Lifecycle observer for logging and metrics</td></tr>
+              <tr><td><code>fallbackPollMs</code></td><td><code>3000</code></td><td>Fallback snapshot interval (ms) for canvas or child frame updates</td></tr>
+              <tr><td><code>maxWsPayloadBytes</code></td><td><code>16777216</code></td><td>Maximum accepted incoming WebSocket message size in bytes (16 MB)</td></tr>
+              <tr><td><code>authorizeUpgrade</code></td><td>—</td><td>Auth gate returning <code>boolean</code> or <code>{'{ allowed, sessionId?, statusCode?, reason? }'}</code></td></tr>
+              <tr><td><code>validateUrl</code></td><td>—</td><td>URL allow/deny policy for navigations, popups &amp; assets</td></tr>
+              <tr><td><code>resolveInitialContext</code></td><td>—</td><td>Pre-hydrate new sessions with saved <code>PortableUserContext</code></td></tr>
+              <tr><td><code>onSessionEvent</code></td><td>—</td><td>Lifecycle observer for <code>created</code>, <code>resumed</code>, <code>disconnected</code>, <code>navigated</code>, <code>popup</code>, <code>stream_mode</code>, <code>context_exported</code>, <code>context_imported</code>, <code>destroyed</code></td></tr>
             </tbody>
           </table>
         </div>
 
-        <h2>bib/client — new BibClient(options)</h2>
+        <h3>BibServer instance &amp; utilities</h3>
+        <ul>
+          <li><code>server.wsPath</code> / <code>server.assetPath</code> — Resolved WebSocket and asset proxy paths.</li>
+          <li><code>server.attach(httpServer)</code> — Attaches HTTP asset proxying and WS upgrades; returns <code>detach()</code>.</li>
+          <li><code>server.handleHttpRequest(req, res)</code> / <code>server.handleUpgrade(req, socket)</code> — Manual framework wiring.</li>
+          <li><code>server.exportSessionContext(sessionId)</code> — Exports a live session&apos;s <code>PortableUserContext</code> on the backend.</li>
+          <li><code>server.destroySession(sessionId)</code> / <code>server.getStats()</code> / <code>server.close()</code> — Session management &amp; graceful shutdown.</li>
+          <li>Low-level exports: <code>BIB_PROTOCOL_VERSION</code>, <code>rewriteCssUrls</code>, <code>computeAcceptKey</code>, <code>createWsFrameDecoder</code>, <code>encodeWsFrame</code>, <code>WS_OPCODE</code>.</li>
+        </ul>
+
+        <h2>bib-browser/client — new BibClient(options)</h2>
         <div className="table-wrap">
           <table>
             <thead>
@@ -798,6 +931,8 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>endpoint</code></td><td><code>&apos;/__bib_ws__&apos;</code></td><td>Relative path or full <code>ws://</code>/<code>wss://</code> URL</td></tr>
               <tr><td><code>initialUrl</code></td><td>—</td><td>URL opened automatically on first connect</td></tr>
               <tr><td><code>initialContext</code></td><td>—</td><td>Saved context imported on first fresh connect</td></tr>
+              <tr><td><code>sessionId</code></td><td><code>&apos;&apos;</code></td><td>Existing session ID to attach or resume</td></tr>
+              <tr><td><code>blockServerMedia</code></td><td>server default</td><td>Override server media blocking on connect</td></tr>
               <tr><td><code>popupPolicy</code></td><td>server default</td><td>Override popup policy (<code>&apos;same-page&apos;</code>, <code>&apos;notify-only&apos;</code>, <code>&apos;block&apos;</code>)</td></tr>
               <tr><td><code>streamMode</code></td><td>server default</td><td>Override offload strategy (<code>&apos;auto&apos;</code>, <code>&apos;client&apos;</code>, <code>&apos;server&apos;</code>, <code>&apos;server-webrtc&apos;</code>, <code>&apos;server-canvas&apos;</code>, <code>&apos;off&apos;</code>)</td></tr>
               <tr><td><code>canvasStreamFps</code></td><td>server default</td><td>Override target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
@@ -808,16 +943,42 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
               <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>
               <tr><td><code>heartbeatIntervalMs</code></td><td><code>15000</code></td><td>Heartbeat ping interval in ms (<code>0</code> disables)</td></tr>
+              <tr><td><code>heartbeatTimeoutMs</code></td><td><code>10000</code></td><td>Pong wait timeout in ms before forcing reconnect</td></tr>
+              <tr><td><code>WebSocket</code></td><td><code>globalThis.WebSocket</code></td><td>Custom WebSocket constructor (useful in tests or custom runtimes)</td></tr>
             </tbody>
           </table>
         </div>
 
-        <h2>bib/protocol helpers</h2>
+        <h3>BibClient methods, getters &amp; low-level exports</h3>
         <ul>
+          <li><strong>Lifecycle:</strong> <code>mount(container)</code>, <code>unmount()</code>, <code>connect(sessionId?)</code>, <code>disconnect({'{ keepSessionAlive?, autoReconnect? }'})</code>, <code>destroy()</code></li>
+          <li><strong>Navigation &amp; styling:</strong> <code>navigate(url)</code>, <code>back()</code>, <code>forward()</code>, <code>reload()</code>, <code>resize(w, h)</code>, <code>setForceDark(enabled)</code>, <code>setOptions(opts)</code>, <code>getDocument()</code></li>
+          <li><strong>Context:</strong> <code>exportContext(timeoutMs?)</code>, <code>importContext(ctx, {'{ navigateToLastUrl?, freshSession?, timeoutMs? }'})</code></li>
+          <li><strong>Getters:</strong> <code>status</code>, <code>sessionId</code>, <code>url</code>, <code>title</code>, <code>canGoBack</code>, <code>canGoForward</code>, <code>streamMode</code>, <code>forceDark</code>, <code>resumedCount</code>, <code>stats</code></li>
+          <li><strong>Low-level exports:</strong> <code>reconcileHeadStyles</code>, <code>morphChildren</code>, <code>morphNode</code>, <code>hydrateNewSubtree</code>, <code>applyForceDarkStyle</code>, <code>paintCanvasFrame</code>, <code>findCanvasByFrameAndId</code>, <code>attachMirrorEventBridge</code></li>
+        </ul>
+
+        <h2>bib-browser/react — &lt;BibViewport /&gt; &amp; useBib()</h2>
+        <ul>
+          <li>
+            <strong><code>&lt;BibViewport /&gt;</code> props:</strong> <code>url</code> (navigates reactively when changed), <code>className</code>, <code>style</code>, <code>id</code>, every <code>BibClientOptions</code> field (except <code>initialUrl</code>; dynamic option changes sync live without reconnecting), and callbacks <code>onStatusChange</code>, <code>onReady</code>, <code>onUrlChange</code>, <code>onTitleChange</code>, <code>onLoad</code>, <code>onHistoryChange</code>, <code>onStats</code>, <code>onPopup</code>, <code>onStreamModeChange</code>, <code>onDownload</code>, <code>onContext</code>, <code>onLog</code>, <code>onError</code>.
+          </li>
+          <li>
+            <strong><code>BibViewportHandle</code> (<code>ref.current</code>):</strong> <code>navigate</code>, <code>back</code>, <code>forward</code>, <code>reload</code>, <code>resize</code>, <code>setForceDark</code>, <code>setOptions</code>, <code>getDocument</code>, <code>exportContext</code>, <code>importContext</code>, <code>connect</code>, <code>disconnect</code>, <code>destroy</code>, <code>getClient</code>.
+          </li>
+          <li>
+            <strong><code>useBib(options)</code> returns:</strong> <code>containerRef</code>, reactive state (<code>status</code>, <code>sessionId</code>, <code>url</code>, <code>title</code>, <code>canGoBack</code>, <code>canGoForward</code>, <code>activeStreamMode</code>, <code>forceDark</code>, <code>resumedCount</code>, <code>stats</code>, <code>error</code>), and all imperative actions listed above.
+          </li>
+        </ul>
+
+        <h2>bib-browser/protocol helpers</h2>
+        <ul>
+          <li><code>BIB_PROTOCOL_VERSION</code> — Current wire protocol version (<code>1</code>).</li>
           <li><code>createEmptyContext(lastUrl?)</code> — Creates a blank v1 <code>PortableUserContext</code>.</li>
           <li><code>isValidPortableContext(value)</code> — Strict runtime schema validator.</li>
           <li><code>serializeContext(ctx)</code> / <code>parseContext(raw)</code> — Validated JSON encoding and decoding.</li>
           <li><code>summarizeContext(ctx)</code> — Safe metadata counts without exposing cookie values.</li>
+          <li><code>isServerMessage(value)</code> / <code>isClientMessage(value)</code> — Runtime guards for wire protocol frames.</li>
         </ul>
 
         <p>
