@@ -287,6 +287,31 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
     expect(client.canGoBack).toBe(true);
     expect(client.stats.updates).toBe(1);
 
+    // Verify data-darkreader-* attributes survive subsequent DOM snapshots without thrashing
+    const heading = client.getDocument()?.querySelector('h1[data-bib-id="f0_1"]');
+    heading?.setAttribute('data-darkreader-inline-color', '');
+    ws1.receive({
+      type: 'snapshot',
+      isNavigation: false,
+      url: 'https://example.com/',
+      title: 'Example',
+      canGoBack: true,
+      canGoForward: false,
+      htmlClass: '',
+      htmlStyle: '',
+      bodyClass: '',
+      bodyStyle: '',
+      styles: [{ key: 'inline:0', kind: 'style', content: 'body{margin:0}' }],
+      bodyHtml: '<h1 data-bib-id="f0_1">Hello Updated</h1>',
+      frameKey: 'f0',
+      nodeCount: 1,
+      bytes: 48,
+      serializeMs: 4,
+      mediaBlockedCount: 2,
+    });
+    expect(heading?.textContent).toBe('Hello Updated');
+    expect(heading?.hasAttribute('data-darkreader-inline-color')).toBe(true);
+
     // Export context round-trip
     const ctx = createEmptyContext('https://example.com/');
     const exportPromise = client.exportContext();

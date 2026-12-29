@@ -576,7 +576,13 @@ export function morphNode(
     }
   }
   for (const attr of Array.from(oldEl.attributes)) {
-    if (attr.name === 'data-bib-canvas-drawn' || attr.name === 'data-bib-last-srcdoc') continue;
+    if (
+      attr.name === 'data-bib-canvas-drawn' ||
+      attr.name === 'data-bib-last-srcdoc' ||
+      attr.name.startsWith('data-darkreader-')
+    ) {
+      continue;
+    }
     if (!newEl.hasAttribute(attr.name)) {
       oldEl.removeAttribute(attr.name);
     }
