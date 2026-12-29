@@ -10,6 +10,7 @@ export {
   type BibImportContextOptions,
 } from './client.js';
 export {
+  applyForceDarkStyle,
   findCanvasByFrameAndId,
   hydrateNewSubtree,
   morphChildren,

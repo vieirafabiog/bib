@@ -232,8 +232,9 @@ paint frame, causing visible CSS flickering. Instead, `reconcileHeadStyles()`:
 - Indexes existing `[data-bib-sk]` nodes by key.
 - Updates changed `<style>.textContent` or `<link href>` in place without moving
   already-ordered nodes (re-inserting a `<link>` forces Chromium to reload it).
-- Inserts new stylesheets before removing obsolete keys so no frame is ever
-  rendered unstyled.
+- `applyForceDarkStyle()` manages a standalone `<style data-bib-force-dark="1">`
+  (outside `data-bib-sk`, so `reconcileHeadStyles` preserves it across snapshots)
+  and counter-inverts media inside nested iframes with zero server overhead.
 
 ### Keyed DOM Morphing (`domMorph.ts` — `morphChildren` / `morphNode`)
 
@@ -288,5 +289,5 @@ the parsed incoming `<template>`:
 
 `npm run test:e2e` spins up a self-contained local HTTP server serving the real
 compiled `dist/client/index.js` bundle alongside `dist/server/index.js` and
-launches headless Chrome to verify all 10 end-to-end scenarios deterministically
+launches headless Chrome to verify all 11 end-to-end scenarios deterministically
 without relying on external internet availability.

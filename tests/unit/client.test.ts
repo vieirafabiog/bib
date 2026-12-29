@@ -251,6 +251,18 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
       reason: 'webrtc-unavailable',
     });
 
+    // Per-viewport forceDark injects client-side style without touching WS, and colorScheme forwards to server
+    const sentCountBeforeForceDark = ws1.sent.length;
+    client.setForceDark(true);
+    expect(client.forceDark).toBe(true);
+    expect(ws1.sent.length).toBe(sentCountBeforeForceDark);
+    expect(client.getDocument()?.head.querySelector('style[data-bib-force-dark="1"]')).not.toBeNull();
+
+    client.setOptions({ colorScheme: 'dark', forceDark: false });
+    expect(client.forceDark).toBe(false);
+    expect(client.getDocument()?.head.querySelector('style[data-bib-force-dark="1"]')).toBeNull();
+    expect(ws1.sent).toContainEqual({ type: 'set_options', colorScheme: 'dark' });
+
     ws1.receive({
       type: 'snapshot',
       isNavigation: true,

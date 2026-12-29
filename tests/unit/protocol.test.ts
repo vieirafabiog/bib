@@ -123,7 +123,13 @@ describe('bib/protocol — Wire message guards', () => {
 
     expect(isClientMessage({ type: 'navigate', url: 'https://example.com' })).toBe(true);
     expect(
-      isClientMessage({ type: 'set_options', popupPolicy: 'notify-only', streamMode: 'auto', canvasStreamFps: 15 })
+      isClientMessage({
+        type: 'set_options',
+        popupPolicy: 'notify-only',
+        streamMode: 'auto',
+        colorScheme: 'dark',
+        canvasStreamFps: 15,
+      })
     ).toBe(true);
     expect(isClientMessage({ type: 'rtc_answer', streamId: 'r1', sdp: 'v=0' })).toBe(true);
     expect(isClientMessage({ type: 'stream_fallback', fromMode: 'server-webrtc', reason: 'ice-timeout' })).toBe(true);

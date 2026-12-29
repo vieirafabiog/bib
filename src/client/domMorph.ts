@@ -119,6 +119,57 @@ function findDocumentForFrameKey(rootDoc: Document, frameKey: string): Document 
   return null;
 }
 
+const FORCE_DARK_ROOT_CSS =
+  'html{filter:invert(0.92) hue-rotate(180deg)!important;background:#fff!important;}' +
+  'img,video,picture,canvas{filter:invert(1) hue-rotate(180deg)!important;}';
+
+const FORCE_DARK_NESTED_MEDIA_CSS =
+  'img,video,picture,canvas{filter:invert(1) hue-rotate(180deg)!important;}';
+
+function syncNestedForceDark(doc: Document, enabled: boolean): void {
+  const iframes = doc.querySelectorAll('iframe[data-bib-frame-key]');
+  for (let i = 0; i < iframes.length; i++) {
+    const childDoc = (iframes[i] as HTMLIFrameElement).contentDocument;
+    if (!childDoc || !childDoc.head) continue;
+    const existing = childDoc.head.querySelector('style[data-bib-force-dark-media="1"]');
+    if (enabled) {
+      if (!existing) {
+        const st = childDoc.createElement('style');
+        st.setAttribute('data-bib-force-dark-media', '1');
+        st.textContent = FORCE_DARK_NESTED_MEDIA_CSS;
+        childDoc.head.appendChild(st);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+    syncNestedForceDark(childDoc, enabled);
+  }
+}
+
+/**
+ * Toggles a zero-server-cost smart dark-mode CSS filter inside the mirrored
+ * viewport document (and counter-inverts media inside nested iframes so photos,
+ * videos, and `<canvas>` elements keep their natural colors).
+ *
+ * Uses `data-bib-force-dark` rather than `data-bib-sk` so `reconcileHeadStyles`
+ * never removes it across live snapshots.
+ */
+export function applyForceDarkStyle(rootDoc: Document, enabled: boolean): void {
+  if (!rootDoc.head) return;
+  const existing = rootDoc.head.querySelector('style[data-bib-force-dark="1"]');
+  if (enabled) {
+    if (!existing) {
+      const st = rootDoc.createElement('style');
+      st.setAttribute('data-bib-force-dark', '1');
+      st.textContent = FORCE_DARK_ROOT_CSS;
+      rootDoc.head.appendChild(st);
+    }
+  } else if (existing) {
+    existing.remove();
+  }
+  syncNestedForceDark(rootDoc, enabled);
+}
+
 /**
  * Locates a `<canvas>` by its `frameKey` and `data-bib-id` inside either the
  * top-level mirror document or a nested child `<iframe>`.

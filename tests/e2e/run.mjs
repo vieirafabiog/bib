@@ -220,6 +220,32 @@ const OAUTH_CALLBACK_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const THEME_HTML = `<!doctype html>
+<html>
+<head>
+  <title>Theme Test</title>
+  <style>
+    body { background: rgb(255, 255, 255); color: rgb(15, 23, 42); font-family: sans-serif; }
+    @media (prefers-color-scheme: dark) {
+      body { background: rgb(15, 23, 42); color: rgb(248, 250, 252); }
+    }
+  </style>
+</head>
+<body>
+  <h1 id="theme-heading">Theme Target</h1>
+  <div id="scheme-js">unknown</div>
+  <img id="theme-img" src="/target/logo.svg" width="120" height="32" />
+  <script>
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const update = () => {
+      document.getElementById('scheme-js').textContent = mq.matches ? 'dark' : 'light';
+    };
+    update();
+    mq.addEventListener('change', update);
+  </script>
+</body>
+</html>`;
+
 const RDP_CANVAS_HTML = `<!doctype html>
 <html>
 <head><title>Windows Remote Canvas Stream</title></head>
@@ -463,6 +489,12 @@ async function run() {
       // Embeddable streaming canvas (no XFO/CSP blocker) -> eligible for Tier 1 native-iframe offload!
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(RDP_CANVAS_HTML);
+      return;
+    }
+    if (pathname === '/target/theme') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(THEME_HTML);
       return;
     }
     if (pathname === '/target/nested-host') {
@@ -1164,7 +1196,71 @@ async function run() {
     }
 
     // =========================================================================
-    // Scenario 10: Parallel Multi-Session Isolation & Clean Teardown
+    // Scenario 10: Per-Page Dark Mode (colorScheme + client forceDark + getDocument)
+    // =========================================================================
+    {
+      await page.evaluate((u) => {
+        window.__bib.setOptions({ colorScheme: 'light', forceDark: false });
+        window.__bib.navigate(u);
+      }, `${origin}/target/theme`);
+
+      await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('scheme-js')?.textContent === 'light' }),
+        null,
+        10_000
+      );
+
+      // 1. Native prefers-color-scheme: dark via server emulateMedia
+      await page.evaluate(() => window.__bib.setOptions({ colorScheme: 'dark' }));
+      const nativeDarkOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({
+          ok: document.getElementById('scheme-js')?.textContent === 'dark',
+          val: document.getElementById('scheme-js')?.textContent,
+        }),
+        null,
+        8000
+      );
+
+      // 2. Client-side zero-server-cost forceDark filter (inverts page, counter-inverts <img>)
+      await page.evaluate(() => window.__bib.setOptions({ colorScheme: 'light', forceDark: true }));
+      const forceDarkOn = await page.evaluate(() => {
+        const doc = window.__bib.getDocument();
+        if (!doc) return { ok: false };
+        const styleEl = doc.head.querySelector('style[data-bib-force-dark="1"]');
+        const htmlFilter = doc.defaultView?.getComputedStyle(doc.documentElement).filter || '';
+        const imgEl = doc.getElementById('theme-img');
+        const imgFilter = imgEl ? doc.defaultView?.getComputedStyle(imgEl).filter || '' : '';
+        return {
+          ok: Boolean(styleEl && htmlFilter.includes('invert(') && imgFilter.includes('invert(')),
+          htmlFilter,
+          imgFilter,
+        };
+      });
+
+      // 3. Turn forceDark off cleanly -> style removed & filter back to none
+      await page.evaluate(() => window.__bib.setForceDark(false));
+      const forceDarkOff = await page.evaluate(() => {
+        const doc = window.__bib.getDocument();
+        if (!doc) return false;
+        const styleEl = doc.head.querySelector('style[data-bib-force-dark="1"]');
+        const htmlFilter = doc.defaultView?.getComputedStyle(doc.documentElement).filter || '';
+        return !styleEl && htmlFilter === 'none';
+      });
+
+      const passed = nativeDarkOk.ok && forceDarkOn.ok && forceDarkOff;
+      record(
+        'Scenario 10: Per-Page Dark Mode (colorScheme + client forceDark + getDocument)',
+        passed,
+        `nativeDark=${nativeDarkOk.ok}, forceDarkOn=${forceDarkOn.ok}, forceDarkOff=${forceDarkOff}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 11: Parallel Multi-Session Isolation & Clean Teardown
     // =========================================================================
     {
       const sid1 = await page.evaluate(() => window.__bib.sessionId);
@@ -1207,7 +1303,7 @@ async function run() {
         statsAfterDestroy.activeSessions === 0 &&
         pageErrors.length === 0;
       record(
-        'Scenario 10: Parallel Multi-Session Isolation & Clean Teardown',
+        'Scenario 11: Parallel Multi-Session Isolation & Clean Teardown',
         passed,
         `sid1!=sid2(${sid1 !== sid2}), isolated="${isolated.val}", active=${statsBeforeDestroy.activeSessions}->${statsAfterDestroy.activeSessions}, pageErrors=${pageErrors.length}`
       );

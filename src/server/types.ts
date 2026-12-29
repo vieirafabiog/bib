@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type {
   BibActiveStreamMode,
+  BibColorScheme,
   BibIceServer,
   BibPopupPolicy,
   BibStreamModePreference,
@@ -71,6 +72,8 @@ export interface BibServerOptions {
   defaultViewport?: { width: number; height: number };
   /** Browser locale sent via Accept-Language and navigator.language. Defaults to `'en-US'`. */
   locale?: string;
+  /** Optional `prefers-color-scheme` emulated per session (`'light' | 'dark' | 'no-preference'`). */
+  colorScheme?: BibColorScheme;
   /** Custom User-Agent string for remote pages and proxied assets. */
   userAgent?: string;
   /**

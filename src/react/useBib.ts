@@ -7,6 +7,7 @@ import {
 } from '../client/index.js';
 import type {
   BibActiveStreamMode,
+  BibColorScheme,
   BibConnectionStatus,
   BibDownloadEvent,
   BibLogLevel,
@@ -43,6 +44,7 @@ export interface UseBibResult {
   canGoBack: boolean;
   canGoForward: boolean;
   activeStreamMode: BibActiveStreamMode;
+  forceDark: boolean;
   resumedCount: number;
   stats: BibStreamStats;
   error: BibClientEventMap['error'] | null;
@@ -51,13 +53,17 @@ export interface UseBibResult {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
+  setForceDark: (enabled: boolean) => void;
   setOptions: (options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
     streamMode?: BibStreamModePreference;
+    colorScheme?: BibColorScheme;
+    forceDark?: boolean;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }) => void;
+  getDocument: () => Document | null;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -88,6 +94,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
   const [canGoBack, setCanGoBack] = useState<boolean>(false);
   const [canGoForward, setCanGoForward] = useState<boolean>(false);
   const [activeStreamMode, setActiveStreamMode] = useState<BibActiveStreamMode>('dom');
+  const [forceDarkState, setForceDarkState] = useState<boolean>(Boolean(options.forceDark));
   const [resumedCount, setResumedCount] = useState<number>(0);
   const [stats, setStats] = useState<BibStreamStats>(INITIAL_STATS);
   const [error, setError] = useState<BibClientEventMap['error'] | null>(null);
@@ -108,6 +115,8 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     blockServerMedia: options.blockServerMedia,
     popupPolicy: options.popupPolicy,
     streamMode: options.streamMode,
+    colorScheme: options.colorScheme,
+    forceDark: options.forceDark,
     canvasStreamFps: options.canvasStreamFps,
     canvasQuality: options.canvasQuality,
     autoReconnect: options.autoReconnect,
@@ -212,10 +221,20 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
   const forward = useCallback(() => clientRef.current?.forward(), []);
   const reload = useCallback(() => clientRef.current?.reload(), []);
   const resize = useCallback((w: number, h: number) => clientRef.current?.resize(w, h), []);
+  const setForceDark = useCallback((enabled: boolean) => {
+    setForceDarkState(Boolean(enabled));
+    clientRef.current?.setForceDark(enabled);
+  }, []);
   const setOptions = useCallback(
-    (opts: { blockServerMedia?: boolean; popupPolicy?: BibPopupPolicy }) => clientRef.current?.setOptions(opts),
+    (opts: Parameters<BibClient['setOptions']>[0]) => {
+      if (typeof opts.forceDark === 'boolean') {
+        setForceDarkState(opts.forceDark);
+      }
+      clientRef.current?.setOptions(opts);
+    },
     []
   );
+  const getDocument = useCallback(() => clientRef.current?.getDocument() ?? null, []);
   const exportContext = useCallback(
     (timeoutMs?: number) => clientRef.current?.exportContext(timeoutMs) ?? Promise.resolve(null),
     []
@@ -242,6 +261,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     canGoBack,
     canGoForward,
     activeStreamMode,
+    forceDark: forceDarkState,
     resumedCount,
     stats,
     error,
@@ -250,7 +270,9 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     forward,
     reload,
     resize,
+    setForceDark,
     setOptions,
+    getDocument,
     exportContext,
     importContext,
     connect,

@@ -1,6 +1,7 @@
 import {
   isServerMessage,
   type BibActiveStreamMode,
+  type BibColorScheme,
   type BibConnectionStatus,
   type BibDownloadEvent,
   type BibLogLevel,
@@ -13,7 +14,13 @@ import {
   type PortableUserContext,
   type ServerToClientMessage,
 } from '../protocol/index.js';
-import { findCanvasByFrameAndId, morphChildren, paintCanvasFrame, reconcileHeadStyles } from './domMorph.js';
+import {
+  applyForceDarkStyle,
+  findCanvasByFrameAndId,
+  morphChildren,
+  paintCanvasFrame,
+  reconcileHeadStyles,
+} from './domMorph.js';
 import { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';
 
 const SHELL_SRCDOC = `<!doctype html>
@@ -57,6 +64,17 @@ export interface BibClientOptions {
   canvasStreamFps?: number;
   /** Optional WebP/JPEG encoding quality (`0.1` to `1.0`) for streamed `<canvas>` frames. */
   canvasQuality?: number;
+  /**
+   * Optional `prefers-color-scheme` emulated on the remote Chromium session
+   * (`'light' | 'dark' | 'no-preference'`). Affects sites with native dark mode.
+   */
+  colorScheme?: BibColorScheme;
+  /**
+   * When `true`, injects a zero-server-cost smart dark-mode CSS filter inside
+   * this viewport's mirrored document (preserving natural colors of images,
+   * videos, and `<canvas>`). Defaults to `false`.
+   */
+  forceDark?: boolean;
   /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
   autoReconnect?: boolean;
   /** Base backoff delay (in ms) before the first reconnect attempt. Defaults to `400`. */
@@ -188,6 +206,7 @@ export class BibClient {
   private _canGoBack = false;
   private _canGoForward = false;
   private _streamMode: BibActiveStreamMode = 'dom';
+  private _forceDark = false;
   private _resumedCount = 0;
   private _stats: BibStreamStats = {
     bytes: 0,
@@ -210,6 +229,7 @@ export class BibClient {
       heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 10_000,
     };
     this._sessionId = options.sessionId ?? '';
+    this._forceDark = Boolean(options.forceDark);
     this.pendingUrl = options.initialUrl;
     if (options.initialContext) {
       this.pendingImport = {
@@ -240,6 +260,9 @@ export class BibClient {
   }
   get streamMode(): BibActiveStreamMode {
     return this._streamMode;
+  }
+  get forceDark(): boolean {
+    return this._forceDark;
   }
   get resumedCount(): number {
     return this._resumedCount;
@@ -460,14 +483,43 @@ export class BibClient {
     this.send({ type: 'resize', width, height });
   }
 
+  /**
+   * Returns the live mirrored `<iframe>`'s `Document` (or `null` when unmounted).
+   * Useful for plugging in custom per-viewport CSS or client-side extensions
+   * such as `darkreader` without touching the server.
+   */
+  getDocument(): Document | null {
+    return this.iframe?.contentDocument ?? null;
+  }
+
+  /**
+   * Instantly toggles the client-side smart dark-mode CSS filter on this
+   * viewport (0ms latency, zero server overhead).
+   */
+  setForceDark(enabled: boolean): void {
+    this._forceDark = Boolean(enabled);
+    const doc = this.iframe?.contentDocument;
+    if (doc) {
+      applyForceDarkStyle(doc, this._forceDark);
+    }
+  }
+
   setOptions(options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
     streamMode?: BibStreamModePreference;
+    colorScheme?: BibColorScheme;
+    forceDark?: boolean;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }): void {
-    this.send({ type: 'set_options', ...options });
+    if (typeof options.forceDark === 'boolean') {
+      this.setForceDark(options.forceDark);
+    }
+    const { forceDark: _localOnly, ...serverOpts } = options;
+    if (Object.keys(serverOpts).length > 0) {
+      this.send({ type: 'set_options', ...serverOpts });
+    }
   }
 
   /**
@@ -652,6 +704,9 @@ export class BibClient {
     this.bridge = attachMirrorEventBridge(doc, win, (msg) => {
       this.send(msg);
     });
+    if (this._forceDark) {
+      applyForceDarkStyle(doc, true);
+    }
   }
 
   private teardownOffloadIframe(): void {
@@ -897,6 +952,9 @@ export class BibClient {
     const tpl = doc.createElement('template');
     tpl.innerHTML = msg.bodyHtml;
     morphChildren(doc.body, tpl.content, doc);
+    if (this._forceDark) {
+      applyForceDarkStyle(doc, true);
+    }
 
     if (msg.isNavigation) {
       try {
@@ -935,6 +993,7 @@ export class BibClient {
             this.options.blockServerMedia !== msg.blockServerMedia) ||
           (this.options.popupPolicy && this.options.popupPolicy !== msg.popupPolicy) ||
           this.options.streamMode !== undefined ||
+          this.options.colorScheme !== undefined ||
           typeof this.options.canvasStreamFps === 'number' ||
           typeof this.options.canvasQuality === 'number'
         ) {
@@ -946,6 +1005,7 @@ export class BibClient {
                 : {}),
               ...(this.options.popupPolicy ? { popupPolicy: this.options.popupPolicy } : {}),
               ...(this.options.streamMode ? { streamMode: this.options.streamMode } : {}),
+              ...(this.options.colorScheme ? { colorScheme: this.options.colorScheme } : {}),
               ...(typeof this.options.canvasStreamFps === 'number'
                 ? { canvasStreamFps: this.options.canvasStreamFps }
                 : {}),

@@ -23,6 +23,7 @@ export {
   isClientMessage,
   isServerMessage,
   type BibActiveStreamMode,
+  type BibColorScheme,
   type BibConnectionStatus,
   type BibDownloadEvent,
   type BibIceServer,

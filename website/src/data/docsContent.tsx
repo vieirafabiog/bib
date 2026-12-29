@@ -264,6 +264,25 @@ export function PortalView() {
 }`}
         />
 
+        <h2>Per-page dark mode &amp; custom styling</h2>
+        <p>
+          Keep dark mode strictly opt-in per viewport with zero extra server RAM: pass{' '}
+          <code>colorScheme=&quot;dark&quot;</code> to emulate <code>prefers-color-scheme</code> for
+          sites with native dark themes, or <code>forceDark</code> to inject a lightweight
+          client-side inversion filter that preserves natural image, video, and{' '}
+          <code>&lt;canvas&gt;</code> colors. You can also call <code>ref.current?.getDocument()</code>{' '}
+          to attach custom CSS or a client-side library like <code>darkreader</code> on a single tab.
+        </p>
+        <CodeBlock
+          label="DarkToggle.tsx"
+          code={`<BibViewport
+  ref={ref}
+  url="https://erp.company.internal/"
+  colorScheme={dark ? 'dark' : 'light'}
+  forceDark={forceDark}
+/>`}
+        />
+
         <h2>Keeping multiple tabs alive</h2>
         <p>
           Each mounted <code>&lt;BibViewport /&gt;</code> owns an isolated server session. To let
@@ -783,6 +802,8 @@ client.disconnect({ keepSessionAlive: true, autoReconnect: true });`}
               <tr><td><code>streamMode</code></td><td>server default</td><td>Override offload strategy (<code>&apos;auto&apos;</code>, <code>&apos;client&apos;</code>, <code>&apos;server&apos;</code>, <code>&apos;server-webrtc&apos;</code>, <code>&apos;server-canvas&apos;</code>, <code>&apos;off&apos;</code>)</td></tr>
               <tr><td><code>canvasStreamFps</code></td><td>server default</td><td>Override target FPS for adaptive live <code>&lt;canvas&gt;</code> streaming (<code>0</code> disables)</td></tr>
               <tr><td><code>canvasQuality</code></td><td>server default</td><td>Override WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
+              <tr><td><code>colorScheme</code></td><td>server default</td><td>Emulate <code>prefers-color-scheme</code> (<code>&apos;light&apos;</code>, <code>&apos;dark&apos;</code>, <code>&apos;no-preference&apos;</code>)</td></tr>
+              <tr><td><code>forceDark</code></td><td><code>false</code></td><td>Zero-server-cost client-side smart dark-mode CSS filter on this viewport</td></tr>
               <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>
               <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
               <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>

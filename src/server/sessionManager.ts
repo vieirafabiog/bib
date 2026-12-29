@@ -7,6 +7,7 @@ import {
   isClientMessage,
   isValidPortableContext,
   type BibActiveStreamMode,
+  type BibColorScheme,
   type BibIceServer,
   type BibPopupPolicy,
   type BibStreamModePreference,
@@ -58,6 +59,7 @@ interface LiveSession {
   popupPolicy: BibPopupPolicy;
   streamMode: BibStreamModePreference;
   activeStreamMode: BibActiveStreamMode;
+  colorScheme?: BibColorScheme;
   canvasStreamFps: number;
   canvasQuality: number;
   activeCanvasStreaming: boolean;
@@ -79,6 +81,7 @@ export interface ResolvedServerConfig {
   assetPath: string;
   defaultViewport: { width: number; height: number };
   locale: string;
+  colorScheme?: BibColorScheme;
   userAgent: string;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
@@ -448,6 +451,7 @@ export class BibSessionManager {
         popupPolicy: this.config.popupPolicy,
         streamMode: this.config.streamMode,
         activeStreamMode: 'dom',
+        colorScheme: this.config.colorScheme,
         canvasStreamFps: this.config.canvasStreamFps,
         canvasQuality: this.config.canvasQuality,
         activeCanvasStreaming: false,
@@ -508,6 +512,7 @@ export class BibSessionManager {
       viewport: this.config.defaultViewport,
       locale: this.config.locale,
       userAgent: this.config.userAgent,
+      ...(this.config.colorScheme ? { colorScheme: this.config.colorScheme } : {}),
       ...(initialContext?.storageState ? { storageState: initialContext.storageState } : {}),
     });
 
@@ -699,6 +704,9 @@ export class BibSessionManager {
         void this.syncCanvasStreamState(session, false, undefined, '');
 
         await popup.setViewportSize(session.viewport).catch(() => {});
+        if (session.colorScheme) {
+          await popup.emulateMedia({ colorScheme: session.colorScheme }).catch(() => {});
+        }
         await this.attachPageHooks(session, popup);
 
         // If a self-closing OAuth popup calls window.close(), automatically restore its opener page!
@@ -1751,6 +1759,19 @@ export class BibSessionManager {
               void this.syncCanvasStreamState(s, Boolean(s.lastPrimaryCanvas), s.lastPrimaryCanvas, s.lastUrl);
             }
           }
+          if (
+            msg.colorScheme === 'light' ||
+            msg.colorScheme === 'dark' ||
+            msg.colorScheme === 'no-preference'
+          ) {
+            s.colorScheme = msg.colorScheme;
+            await Promise.all(
+              s.pages
+                .filter((p) => !p.isClosed())
+                .map((p) => p.emulateMedia({ colorScheme: msg.colorScheme }).catch(() => {}))
+            );
+            this.scheduleSnapshotPush(s, true, 60);
+          }
           if (typeof msg.canvasStreamFps === 'number' && Number.isFinite(msg.canvasStreamFps)) {
             s.canvasStreamFps = Math.max(0, Math.min(30, Math.round(msg.canvasStreamFps)));
             if (s.canvasStreamFps === 0) {
@@ -2114,6 +2135,7 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
     assetPath: normalizePath(options.assetPath, '/__bib_asset__'),
     defaultViewport: options.defaultViewport ?? { width: 1280, height: 800 },
     locale: options.locale ?? 'en-US',
+    colorScheme: options.colorScheme,
     userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
     blockServerMedia: options.blockServerMedia ?? true,
     popupPolicy: options.popupPolicy ?? 'same-page',

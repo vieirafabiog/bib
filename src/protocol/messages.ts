@@ -19,6 +19,11 @@ export type BibConnectionStatus =
 export type BibLogLevel = 'info' | 'warn' | 'error';
 
 /**
+ * Preferred CSS `prefers-color-scheme` emulated on the remote Chromium session.
+ */
+export type BibColorScheme = 'light' | 'dark' | 'no-preference';
+
+/**
  * Controls how `bib/server` handles new tabs / popups opened by a remote page
  * (`window.open`, `<a target="_blank">`, `<form target="_blank">`).
  *
@@ -328,6 +333,7 @@ export type ClientToServerMessage =
       blockServerMedia?: boolean;
       popupPolicy?: BibPopupPolicy;
       streamMode?: BibStreamModePreference;
+      colorScheme?: BibColorScheme;
       canvasStreamFps?: number;
       canvasQuality?: number;
     }

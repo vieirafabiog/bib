@@ -40,6 +40,7 @@ Headless browser-in-browser library for Node.js and the web — focused on **low
 - [User Context Persistence](#user-context-persistence)
 - [New Tabs, Popups & Login Redirects](#new-tabs-popups--login-redirects)
 - [Adaptive Live `<canvas>` Streaming (RDP / VDI / Remote Desktops)](#adaptive-live-canvas-streaming-rdp--vdi--remote-desktops)
+- [Per-Page Dark Mode & Custom Styling](#per-page-dark-mode--custom-styling)
 - [Reconnection and Fault Tolerance](#reconnection-and-fault-tolerance)
 - [Security and Access Control](#security-and-access-control)
 - [Low-RAM Server Optimization](#low-ram-server-optimization)
@@ -422,6 +423,27 @@ const bib = createBibServer({
 />
 ```
 
+## Per-Page Dark Mode & Custom Styling
+
+`bib-browser` stays 100% headless (no built-in theme button), while giving you three composable primitives to enable dark mode per viewport — without touching other users or tabs:
+
+1. **Native `colorScheme` (`'light' | 'dark' | 'no-preference'`)**: Emulates `prefers-color-scheme` on that session's Chromium pages so modern sites switch to their official dark theme.
+2. **Zero-server-cost `forceDark` (`boolean`)**: Injects a lightweight smart inversion stylesheet directly inside the client mirror `<iframe>` (and counter-inverts `<img>`, `<video>`, `<picture>`, and `<canvas>` across top-level and nested frames so photos and media keep their natural colors). Toggles in `0 ms` with zero server CPU/RAM overhead.
+3. **Direct mirror document access (`getDocument()`)**: Returns the live mirrored `Document` so you can plug in custom CSS or a client-side library such as [`darkreader`](https://www.npmjs.com/package/darkreader) on a single tab.
+
+```tsx
+<BibViewport
+  ref={ref}
+  url="https://erp.company.internal/"
+  colorScheme={isDark ? 'dark' : 'light'}
+  forceDark={forceDark}
+/>
+
+// Or toggle instantaneously on a single viewport:
+ref.current?.setForceDark(true);
+const mirrorDoc = ref.current?.getDocument();
+```
+
 ## Reconnection and Fault Tolerance
 
 WebSocket drops (Wi-Fi switches, laptop sleep, proxy timeouts) are handled on both sides without losing the user's open page or in-memory JavaScript state:
@@ -495,6 +517,7 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `headless` | `boolean` | `true` | Run Chromium in headless mode |
 | `defaultViewport` | `{ width: number; height: number }` | `{ width: 1280, height: 800 }` | Initial viewport assigned to new sessions |
 | `locale` | `string` | `'en-US'` | Browser locale |
+| `colorScheme` | `'light' \| 'dark' \| 'no-preference'` | browser default | Initial `prefers-color-scheme` emulated per session |
 | `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
 | `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for HTTP images on server Chromium (`blob:`/`data:` always allowed; auto-paused during active `<canvas>` streaming) |
 | `streamMode` | `'auto' \| 'client' \| 'server' \| 'server-webrtc' \| 'server-canvas' \| 'off'` | `'auto'` | 4-tier offload cascade (`native-iframe` -> `server-webrtc` -> `server-canvas`) for pages with active large `<canvas>` streams |
@@ -539,6 +562,8 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | `streamMode` | `BibStreamModePreference` | server default | Override streaming offload strategy (`'auto'`, `'client'`, `'server'`, `'server-webrtc'`, `'server-canvas'`, `'off'`) |
 | `canvasStreamFps` | `number` | server default | Override target FPS for adaptive live `<canvas>` streaming (`0` disables) |
 | `canvasQuality` | `number` | server default | Override WebP/JPEG encoding quality (`0.1`–`1.0`) for `<canvas>` frames |
+| `colorScheme` | `'light' \| 'dark' \| 'no-preference'` | server default | Emulate `prefers-color-scheme` for this session |
+| `forceDark` | `boolean` | `false` | Apply zero-server-cost client-side smart dark-mode CSS filter on this viewport |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
 | `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
 | `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |
@@ -549,15 +574,15 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 #### `BibClient` methods & properties
 
 - **Lifecycle**: `mount(container)`, `unmount()`, `connect(sessionId?)`, `disconnect({ keepSessionAlive?, autoReconnect? })`, `destroy()`
-- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, canvasStreamFps?, canvasQuality? })`
+- **Navigation**: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setForceDark(enabled)`, `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, colorScheme?, forceDark?, canvasStreamFps?, canvasQuality? })`, `getDocument()`
 - **Context**: `exportContext(timeoutMs?)`, `importContext(context, { navigateToLastUrl?, freshSession?, timeoutMs? })`
 - **Events**: `on(event, listener)` returning an unsubscribe callback. Events: `'status'`, `'ready'`, `'navigate'`, `'load'`, `'history'`, `'popup'`, `'stream_mode'`, `'stats'`, `'download'`, `'context'`, `'log'`, `'error'`.
-- **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `streamMode`, `resumedCount`, `stats`.
+- **Getters**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `streamMode`, `forceDark`, `resumedCount`, `stats`.
 
 ### `bib/react`
 
 - **`<BibViewport />`**: Bare `<div>` wrapper accepting `url`, `className`, `style`, `id`, all `BibClientOptions` (except `initialUrl`), and event callbacks (`onStatusChange`, `onReady`, `onUrlChange`, `onTitleChange`, `onLoad`, `onHistoryChange`, `onPopup`, `onStreamModeChange`, `onStats`, `onDownload`, `onContext`, `onLog`, `onError`). Forwarded `ref` exposes `BibViewportHandle`.
-- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, activeStreamMode, resumedCount, stats, error, navigate, back, forward, reload, resize, setOptions, exportContext, importContext, connect, disconnect, destroy, getClient }`.
+- **`useBib(options?: UseBibOptions)`**: Returns `{ containerRef, status, sessionId, url, title, canGoBack, canGoForward, activeStreamMode, forceDark, resumedCount, stats, error, navigate, back, forward, reload, resize, setForceDark, setOptions, getDocument, exportContext, importContext, connect, disconnect, destroy, getClient }`.
 
 ### `bib/protocol`
 
@@ -603,7 +628,7 @@ npm install
 npm run typecheck   # Strict TypeScript check
 npm test            # Vitest unit tests (protocol, server, client, react)
 npm run build       # Dual ESM + CJS + .d.ts build via tsup
-npm run test:e2e    # Self-contained 10-scenario Playwright E2E suite
+npm run test:e2e    # Self-contained 11-scenario Playwright E2E suite
 ```
 
 ## Contributing

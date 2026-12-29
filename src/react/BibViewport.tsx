@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, type CSSProperties } from 'react';
 import type { BibClient, BibClientEventMap, BibClientOptions, BibImportContextOptions } from '../client/index.js';
 import type {
+  BibColorScheme,
   BibConnectionStatus,
   BibDownloadEvent,
   BibLogLevel,
@@ -19,13 +20,17 @@ export interface BibViewportHandle {
   forward: () => void;
   reload: () => void;
   resize: (width: number, height: number) => void;
+  setForceDark: (enabled: boolean) => void;
   setOptions: (options: {
     blockServerMedia?: boolean;
     popupPolicy?: BibPopupPolicy;
     streamMode?: BibStreamModePreference;
+    colorScheme?: BibColorScheme;
+    forceDark?: boolean;
     canvasStreamFps?: number;
     canvasQuality?: number;
   }) => void;
+  getDocument: () => Document | null;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -78,6 +83,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     blockServerMedia,
     popupPolicy,
     streamMode,
+    colorScheme,
+    forceDark,
     canvasStreamFps,
     canvasQuality,
     autoReconnect,
@@ -114,6 +121,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     blockServerMedia,
     popupPolicy,
     streamMode,
+    colorScheme,
+    forceDark,
     canvasStreamFps,
     canvasQuality,
     autoReconnect,
@@ -163,6 +172,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
   const lastMediaOptRef = useRef<boolean | undefined>(blockServerMedia);
   const lastPopupPolicyRef = useRef<BibPopupPolicy | undefined>(popupPolicy);
   const lastStreamModeRef = useRef<BibStreamModePreference | undefined>(streamMode);
+  const lastColorSchemeRef = useRef<BibColorScheme | undefined>(colorScheme);
+  const lastForceDarkRef = useRef<boolean | undefined>(forceDark);
   const lastCanvasFpsRef = useRef<number | undefined>(canvasStreamFps);
   const lastCanvasQualityRef = useRef<number | undefined>(canvasQuality);
   useEffect(() => {
@@ -170,6 +181,8 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       blockServerMedia?: boolean;
       popupPolicy?: BibPopupPolicy;
       streamMode?: BibStreamModePreference;
+      colorScheme?: BibColorScheme;
+      forceDark?: boolean;
       canvasStreamFps?: number;
       canvasQuality?: number;
     } = {};
@@ -185,6 +198,14 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       lastStreamModeRef.current = streamMode;
       patch.streamMode = streamMode;
     }
+    if (colorScheme && colorScheme !== lastColorSchemeRef.current) {
+      lastColorSchemeRef.current = colorScheme;
+      patch.colorScheme = colorScheme;
+    }
+    if (typeof forceDark === 'boolean' && forceDark !== lastForceDarkRef.current) {
+      lastForceDarkRef.current = forceDark;
+      patch.forceDark = forceDark;
+    }
     if (typeof canvasStreamFps === 'number' && canvasStreamFps !== lastCanvasFpsRef.current) {
       lastCanvasFpsRef.current = canvasStreamFps;
       patch.canvasStreamFps = canvasStreamFps;
@@ -197,12 +218,14 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       patch.blockServerMedia !== undefined ||
       patch.popupPolicy !== undefined ||
       patch.streamMode !== undefined ||
+      patch.colorScheme !== undefined ||
+      patch.forceDark !== undefined ||
       patch.canvasStreamFps !== undefined ||
       patch.canvasQuality !== undefined
     ) {
       bib.setOptions(patch);
     }
-  }, [blockServerMedia, popupPolicy, streamMode, canvasStreamFps, canvasQuality, bib.setOptions]);
+  }, [blockServerMedia, popupPolicy, streamMode, colorScheme, forceDark, canvasStreamFps, canvasQuality, bib.setOptions]);
 
   useImperativeHandle(
     ref,
@@ -212,7 +235,9 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       forward: bib.forward,
       reload: bib.reload,
       resize: bib.resize,
+      setForceDark: bib.setForceDark,
       setOptions: bib.setOptions,
+      getDocument: bib.getDocument,
       exportContext: bib.exportContext,
       importContext: bib.importContext,
       connect: bib.connect,
@@ -226,7 +251,9 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       bib.forward,
       bib.reload,
       bib.resize,
+      bib.setForceDark,
       bib.setOptions,
+      bib.getDocument,
       bib.exportContext,
       bib.importContext,
       bib.connect,
