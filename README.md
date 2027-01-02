@@ -446,7 +446,7 @@ ref.current?.setForceDark(true);
 
 ### Pluggable Dark Reader recipe (client-side, per tab, 0 server cost)
 
-> **Important (`allowMirrorScripts`):** By default, `bib` disables scripts inside the mirror `<iframe>` (`sandbox` omits `allow-scripts` and sets CSP `script-src 'none'`). Injecting `darkreader` via `<script>` inside `getDocument()` requires passing `allowMirrorScripts={true}` on `<BibViewport />` (or `allowMirrorScripts: true` on `new BibClient(...)` and `createBibServer(...)`).
+> **Important (`allowMirrorScripts`):** By default, `bib` blocks all script execution inside the mirror `<iframe>` via `<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';">` (while keeping `allow-scripts` in `sandbox` strictly so `<canvas>` elements render their bitmaps). Injecting `darkreader` via `<script>` inside `getDocument()` requires passing `allowMirrorScripts={true}` on `<BibViewport />` (or `allowMirrorScripts: true` on `new BibClient(...)` and `createBibServer(...)`), which omits that CSP `<meta>`.
 
 Because the mirrored viewport runs inside an `about:srcdoc` `<iframe>`, inject `darkreader/darkreader.js` into `doc.defaultView` (so it never touches your host React app) and pass a `setFetchMethod` wrapper that resolves relative `/__bib_asset__?...` URLs against `window.location.href`:
 
@@ -514,7 +514,7 @@ const bib = createBibServer({
   allowedOrigins: ['https://app.company.com'],
   sandbox: true, // recommended on Linux hosts where user namespaces are available
   allowClientContextExport: false, // recommended when persisting exclusively server-side
-  allowMirrorScripts: false, // default: mirror iframe omits allow-scripts & sets CSP script-src 'none'
+  allowMirrorScripts: false, // default: CSP script-src 'none'; object-src 'none'; base-uri 'none' (keeps allow-scripts for <canvas>)
   validateSubresources: true,
 
   // 1. Gate every WebSocket connection & bind session ownership
@@ -544,7 +544,7 @@ const bib = createBibServer({
 Additional built-in isolation guarantees:
 
 - Every session runs in its own Playwright `BrowserContext` — cookies, `localStorage`, `sessionStorage`, and HTTP cache are never shared across sessions.
-- The mirrored document strips all `<script>`, `<noscript>`, CSP `<meta>`, and inline `on*` event handler attributes. With `allowMirrorScripts: false` (default), the mirror `<iframe>` also omits `allow-scripts` from `sandbox` and sets CSP `script-src 'none'`, and nested `srcdoc` iframes inject zero `<script>` tags (event bridges attach directly from the parent window).
+- The mirrored document strips all `<script>`, `<noscript>`, CSP `<meta>`, and inline `on*` event handler attributes. With `allowMirrorScripts: false` (default), the mirror `<iframe>` enforces CSP `script-src 'none'; object-src 'none'; base-uri 'none';` (keeping `allow-scripts` in `sandbox` strictly so Chromium renders `<canvas>` bitmaps), and nested `srcdoc` iframes inject zero `<script>` tags (event bridges attach directly from the parent window).
 - Every session generates a unique `assetToken` (`tok=`) required on `/__bib_asset__` and `/__bib_download__`, plus optional `authorizeAssetRequest` and `allowedOrigins` enforcement (WebSocket `Origin` check + CORS restriction).
 - `validateUrl` (assisted by `createUrlValidator` / `isPrivateIpAddress`) is checked before top-level navigation, subframe/document requests, `window.open` popups, `import_context` URLs, `/__bib_asset__` requests, **every HTTP redirect hop** in the asset proxy, and subresources when `validateSubresources` is enabled.
 - Chromium `sandbox` defaults to `false` for Docker/CI compatibility; enable `sandbox: true` on Linux hosts where user namespaces are available.
@@ -669,7 +669,7 @@ Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; ownerI
 | `canvasQuality` | `number` | server default | Override WebP/JPEG encoding quality (`0.1`–`1.0`) for `<canvas>` frames |
 | `colorScheme` | `'light' \| 'dark' \| 'no-preference'` | server default | Emulate `prefers-color-scheme` for this session |
 | `forceDark` | `boolean` | `false` | Apply zero-server-cost client-side smart dark-mode CSS filter on this viewport |
-| `allowMirrorScripts` | `boolean` | `false` | When `false`, mirror iframe omits `allow-scripts` and sets CSP `script-src 'none'`; set `true` only if injecting client-side `<script>` tags (such as `darkreader`) |
+| `allowMirrorScripts` | `boolean` | `false` | When `false`, mirror iframe sets CSP `script-src 'none'; object-src 'none'; base-uri 'none';` (keeps `allow-scripts` in `sandbox` strictly for `<canvas>` rendering); set `true` to omit that CSP `<meta>` for explicit `<script>` injection (such as `darkreader`) |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
 | `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
 | `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |

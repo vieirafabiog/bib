@@ -746,12 +746,15 @@ ref.current?.setForceDark(true);`}
         <h2>Full dynamic dark mode with Dark Reader (per tab, 0 server cost)</h2>
         <div className="callout">
           <strong>Requires <code>allowMirrorScripts</code>:</strong> By default, the mirror{' '}
-          <code>&lt;iframe&gt;</code> omits <code>allow-scripts</code> from its{' '}
-          <code>sandbox</code> attribute and sets CSP <code>script-src &apos;none&apos;</code>.
-          Injecting <code>darkreader</code> via <code>&lt;script&gt;</code> inside{' '}
+          <code>&lt;iframe&gt;</code> blocks all script execution via CSP{' '}
+          <code>script-src &apos;none&apos;; object-src &apos;none&apos;; base-uri &apos;none&apos;</code>{' '}
+          (keeping <code>allow-scripts</code> in <code>sandbox</code> strictly so{' '}
+          <code>&lt;canvas&gt;</code> elements render their bitmaps). Injecting{' '}
+          <code>darkreader</code> via <code>&lt;script&gt;</code> inside{' '}
           <code>getDocument()</code> requires passing <code>allowMirrorScripts={'{true}'}</code> on{' '}
           <code>&lt;BibViewport /&gt;</code> (or <code>allowMirrorScripts: true</code> on{' '}
-          <code>BibClient</code> and <code>createBibServer</code>).
+          <code>BibClient</code> and <code>createBibServer</code>), which omits that CSP{' '}
+          <code>&lt;meta&gt;</code>.
         </div>
         <p>
           Because the mirrored viewport renders inside an <code>about:srcdoc</code>{' '}
@@ -883,7 +886,7 @@ const bib = createBibServer({
   allowedOrigins: ['https://app.company.com'],
   sandbox: true, // recommended on Linux hosts with user namespaces
   allowClientContextExport: false, // recommended when persisting exclusively server-side
-  allowMirrorScripts: false, // default: omits allow-scripts & sets CSP script-src 'none'
+  allowMirrorScripts: false, // default: CSP script-src 'none'; object-src 'none'; base-uri 'none' (keeps allow-scripts for <canvas>)
   validateSubresources: true,
 
   async authorizeUpgrade(req) {
@@ -1000,7 +1003,7 @@ const bib = createBibServer({
               <tr><td><code>canvasQuality</code></td><td>server default</td><td>Override WebP/JPEG quality (<code>0.1</code>–<code>1.0</code>) for streamed <code>&lt;canvas&gt;</code> frames</td></tr>
               <tr><td><code>colorScheme</code></td><td>server default</td><td>Emulate <code>prefers-color-scheme</code> (<code>&apos;light&apos;</code>, <code>&apos;dark&apos;</code>, <code>&apos;no-preference&apos;</code>)</td></tr>
               <tr><td><code>forceDark</code></td><td><code>false</code></td><td>Zero-server-cost client-side smart dark-mode CSS filter on this viewport</td></tr>
-              <tr><td><code>allowMirrorScripts</code></td><td><code>false</code></td><td>When <code>false</code>, mirror iframe omits <code>allow-scripts</code> and sets CSP <code>script-src &apos;none&apos;</code>; set <code>true</code> only for explicit <code>&lt;script&gt;</code> injection such as <code>darkreader</code></td></tr>
+              <tr><td><code>allowMirrorScripts</code></td><td><code>false</code></td><td>When <code>false</code>, mirror iframe sets CSP <code>script-src &apos;none&apos;; object-src &apos;none&apos;; base-uri &apos;none&apos;;</code> (keeps <code>allow-scripts</code> in <code>sandbox</code> strictly for <code>&lt;canvas&gt;</code> rendering); set <code>true</code> to omit that CSP <code>&lt;meta&gt;</code> for explicit <code>&lt;script&gt;</code> injection such as <code>darkreader</code></td></tr>
               <tr><td><code>autoReconnect</code></td><td><code>true</code></td><td>Reconnect automatically on unexpected WS close</td></tr>
               <tr><td><code>reconnectBaseDelayMs</code></td><td><code>400</code></td><td>Initial exponential backoff delay (ms)</td></tr>
               <tr><td><code>reconnectMaxDelayMs</code></td><td><code>8000</code></td><td>Maximum backoff delay (ms)</td></tr>

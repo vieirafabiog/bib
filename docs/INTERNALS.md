@@ -267,12 +267,15 @@ loads a proxied font/stylesheet, `handleAssetRequest()`:
 ### Persistent Mirror Shell (`client.ts`)
 
 `BibClient.mount(container)` inserts a single bare sandboxed `<iframe>` loaded
-once with a static empty `SHELL_SRCDOC`. By default (`allowMirrorScripts: false`),
-the `<iframe>` **omits `allow-scripts`** from `sandbox` and embeds a
-`<meta http-equiv="Content-Security-Policy" content="script-src 'none'">` policy
-so third-party scripts can never execute inside the mirror even indirectly.
-Consumers who explicitly inject client-side scripts (such as `darkreader`) via
-`getDocument()` can opt in with `allowMirrorScripts: true`.
+once with a static empty `SHELL_SRCDOC` (`sandbox="allow-scripts allow-same-origin allow-forms"`).
+By default (`allowMirrorScripts: false`), the shell embeds
+`<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';">`
+to block all script execution — keeping `allow-scripts` in `sandbox` strictly
+because Chromium (per the HTML Living Standard) otherwise treats `<canvas>` as
+non-replaced and collapses it to a `0x0` / blank bitmap. Consumers who
+explicitly inject client-side scripts (such as `darkreader`) via
+`getDocument()` can opt in with `allowMirrorScripts: true`, which omits that
+CSP `<meta>`.
 
 Because `srcdoc` never changes after mount, the top-level mirror `<iframe>`
 never reloads or flashes white across navigations, and the direct DOM event
