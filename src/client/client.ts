@@ -87,8 +87,9 @@ export interface BibClientOptions {
   forceDark?: boolean;
   /**
    * Allows JavaScript execution inside the mirrored viewport `<iframe>` when
-   * explicitly set to `true`. Defaults to `false` (enforces sandbox without
-   * `allow-scripts` and CSP `script-src 'none'`).
+   * explicitly set to `true`. Defaults to `false` (enforces CSP
+   * `script-src 'none'; object-src 'none'; base-uri 'none';` while keeping
+   * `allow-scripts` in `sandbox` so `<canvas>` elements render bitmaps).
    */
   allowMirrorScripts?: boolean;
   /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
@@ -328,10 +329,10 @@ export class BibClient {
 
     const iframe = container.ownerDocument.createElement('iframe');
     const allowScripts = Boolean(this.options.allowMirrorScripts);
-    iframe.setAttribute(
-      'sandbox',
-      allowScripts ? 'allow-scripts allow-same-origin allow-forms' : 'allow-same-origin allow-forms'
-    );
+    // `allow-scripts` is required by the HTML Living Standard so `<canvas>` elements render
+    // bitmaps (instead of collapsing to 0x0 / blank); `buildShellSrcdoc` enforces CSP
+    // `script-src 'none'; object-src 'none'; base-uri 'none';` when `!allowMirrorScripts`.
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
     iframe.style.width = '100%';
     iframe.style.height = '100%';
     iframe.style.border = '0';

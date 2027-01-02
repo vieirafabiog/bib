@@ -365,7 +365,7 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
     vi.useRealTimers();
   });
 
-  it('enforces script-less sandbox and CSP by default and allows opt-in via allowMirrorScripts', () => {
+  it('keeps allow-scripts in sandbox for canvas rendering while enforcing CSP by default and allowing opt-in via allowMirrorScripts', () => {
     MockWebSocket.instances = [];
     const c1 = document.createElement('div');
     const c2 = document.createElement('div');
@@ -380,8 +380,7 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
     });
     safeClient.mount(c1);
     const safeIframe = c1.firstElementChild as HTMLIFrameElement;
-    expect(safeIframe.getAttribute('sandbox')).toBe('allow-same-origin allow-forms');
-    expect(safeIframe.getAttribute('sandbox')).not.toContain('allow-scripts');
+    expect(safeIframe.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms');
     expect(safeIframe.srcdoc).toContain("script-src 'none'");
 
     const ws1 = MockWebSocket.instances[0]!;
