@@ -3,11 +3,22 @@ import type { Duplex } from 'node:stream';
 import type {
   BibActiveStreamMode,
   BibColorScheme,
+  BibDialogType,
   BibIceServer,
   BibPopupPolicy,
   BibStreamModePreference,
   PortableUserContext,
 } from '../protocol/index.js';
+
+/**
+ * Optional structured logger interface consumed by `bib/server`.
+ */
+export interface BibLogger {
+  debug?: (message: string, meta?: Record<string, unknown>) => void;
+  info?: (message: string, meta?: Record<string, unknown>) => void;
+  warn?: (message: string, meta?: Record<string, unknown>) => void;
+  error?: (message: string, meta?: Record<string, unknown>) => void;
+}
 
 /**
  * Minimal structural subset of Node's `http.Server` / `https.Server` accepted
@@ -36,6 +47,8 @@ export type UpgradeAuthResult =
       allowed: boolean;
       /** Optional server-assigned session ID overriding the client query string. */
       sessionId?: string;
+      /** Optional owner identifier used to bind sessions to a user and prevent session hijacking. */
+      ownerId?: string;
       /** HTTP status code sent when `allowed` is `false` (defaults to `401`). */
       statusCode?: number;
       /** Plain-text reason sent in the rejected HTTP response. */
@@ -51,7 +64,11 @@ export type BibSessionLifecycleEvent =
   | { type: 'stream_mode'; sessionId: string; mode: BibActiveStreamMode; url?: string; reason?: string }
   | { type: 'context_exported'; sessionId: string; cookieCount: number; originCount: number }
   | { type: 'context_imported'; sessionId: string; cookieCount: number; originCount: number }
-  | { type: 'destroyed'; sessionId: string; reason: 'client' | 'grace_expired' | 'idle' | 'api' | 'shutdown' };
+  | {
+      type: 'destroyed';
+      sessionId: string;
+      reason: 'client' | 'grace_expired' | 'idle' | 'api' | 'shutdown' | 'browser_crash';
+    };
 
 export interface BibServerOptions {
   /** WebSocket endpoint path. Defaults to `'/__bib_ws__'`. */
@@ -178,6 +195,60 @@ export interface BibServerOptions {
   ) => PortableUserContext | null | undefined | Promise<PortableUserContext | null | undefined>;
   /** Optional observer for session lifecycle events (logging, metrics, auditing). */
   onSessionEvent?: (event: BibSessionLifecycleEvent) => void;
+  /** Authenticated download endpoint path. Defaults to `'/__bib_download__'`. */
+  downloadPath?: string;
+  /** Enable Chromium OS sandbox (recommended in production when configured). Defaults to `false`. */
+  sandbox?: boolean;
+  /** Allow mirrored documents to keep `<script>` tags (unsafe unless strictly isolated). Defaults to `false`. */
+  allowMirrorScripts?: boolean;
+  /** Allow connected clients to request `export_context`. Defaults to `true`. */
+  allowClientContextExport?: boolean;
+  /** Optional allowlist of browser `Origin` headers permitted for upgrades, assets, and downloads. */
+  allowedOrigins?: string[];
+  /** Optional authorization gate run before serving asset proxy or download requests. */
+  authorizeAssetRequest?: (req: IncomingMessage) => boolean | Promise<boolean>;
+  /** Also invoke `validateUrl` for subresource requests inside Chromium. Defaults to `false`. */
+  validateSubresources?: boolean;
+  /** Timeout (in ms) for upstream asset proxy fetches. Defaults to `15_000`. */
+  assetTimeoutMs?: number;
+  /** Maximum response size (in bytes) streamed through the asset proxy. Defaults to `25 MB`. */
+  maxAssetBytes?: number;
+  /** Maximum total decoded upload size (in bytes) accepted per file chooser response. Defaults to `10 MB`. */
+  maxUploadBytes?: number;
+  /** Maximum client-requested viewport dimensions. Defaults to `{ width: 3840, height: 2160 }`. */
+  maxViewport?: { width: number; height: number };
+  /** Ignore TLS certificate errors inside session browser contexts. Defaults to `false`. */
+  ignoreHTTPSErrors?: boolean;
+  /** Optional outbound proxy configuration applied to session browser contexts. */
+  proxy?: { server: string; bypass?: string; username?: string; password?: string };
+  /** Optional HTTP Basic/Digest credentials applied to session browser contexts. */
+  httpCredentials?: { username: string; password: string; origin?: string };
+  /** Optional IANA timezone ID emulated in session browser contexts. */
+  timezoneId?: string;
+  /** Optional extra HTTP headers sent with every request inside session browser contexts. */
+  extraHTTPHeaders?: Record<string, string>;
+  /** Optional device scale factor emulated in session browser contexts. */
+  deviceScaleFactor?: number;
+  /** Force WebGL `preserveDrawingBuffer: true` so canvas capture never returns blank frames. Defaults to `true`. */
+  preserveWebGLDrawingBuffer?: boolean;
+  /**
+   * Optional hook invoked when a remote page opens a JavaScript dialog (`alert`,
+   * `confirm`, `prompt`, `beforeunload`). Return `{ accept, promptText? }` to
+   * handle immediately on the server, or `'client'` / `undefined` to forward to
+   * the connected client.
+   */
+  onDialog?: (info: {
+    sessionId: string;
+    type: BibDialogType;
+    message: string;
+    defaultValue?: string;
+  }) =>
+    | { accept: boolean; promptText?: string }
+    | 'client'
+    | void
+    | Promise<{ accept: boolean; promptText?: string } | 'client' | void>;
+  /** Optional structured logger for diagnostics and error reporting. */
+  logger?: BibLogger;
 }
 
 export interface BibServerStats {
@@ -192,15 +263,17 @@ export interface BibServer {
   readonly wsPath: string;
   /** Resolved asset proxy path (e.g. `'/__bib_asset__'`). */
   readonly assetPath: string;
+  /** Resolved authenticated download path (e.g. `'/__bib_download__'`). */
+  readonly downloadPath: string;
   /**
-   * Attaches HTTP asset handling and WebSocket upgrade handling to a Node
+   * Attaches HTTP asset/download handling and WebSocket upgrade handling to a Node
    * `http.Server` or `https.Server`. Returns a `detach()` function.
    */
   attach(httpServer: HttpServerLike): () => void;
   /**
-   * Handles incoming HTTP requests for `assetPath`.
-   * Returns `true` if the request matched `assetPath` and was handled, or
-   * `false` so your framework (Express/Fastify/Vite) can pass it to `next()`.
+   * Handles incoming HTTP requests for `assetPath` and `downloadPath`.
+   * Returns `true` if the request matched and was handled, or `false` so your
+   * framework (Express/Fastify/Vite) can pass it to `next()`.
    */
   handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
   /**
@@ -208,7 +281,7 @@ export interface BibServer {
    * Returns `true` if the upgrade matched `wsPath`, or `false` to leave it for
    * other WebSocket handlers on the same server.
    */
-  handleUpgrade(req: IncomingMessage, socket: Duplex): boolean;
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head?: Buffer): boolean;
   /**
    * Programmatically exports the `PortableUserContext` of a live session from
    * server-side code (for example, to persist it to a database on logout).

@@ -1,13 +1,16 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
-import type { BrowserContext, Frame, Page } from 'playwright-core';
+import type { BrowserContext, CDPSession, Dialog, FileChooser, Frame, Page } from 'playwright-core';
 import {
   BIB_PROTOCOL_VERSION,
   isClientMessage,
+  isSafeBibId,
   isValidPortableContext,
   type BibActiveStreamMode,
   type BibColorScheme,
+  type BibDialogType,
   type BibIceServer,
   type BibPopupPolicy,
   type BibStreamModePreference,
@@ -17,9 +20,18 @@ import {
 } from '../protocol/index.js';
 import { DEFAULT_USER_AGENT, type AssetSessionLookup } from './assetProxy.js';
 import { BrowserPool } from './browserPool.js';
+import { DownloadStore } from './downloadStore.js';
 import { serializeFrameRecursive } from './serializer.js';
-import type { BibServerOptions, BibServerStats, BibSessionLifecycleEvent } from './types.js';
-import { WS_OPCODE, computeAcceptKey, createWsFrameDecoder, encodeWsFrame, sendWsJson } from './wsFrame.js';
+import type { BibLogger, BibServerOptions, BibServerStats, BibSessionLifecycleEvent } from './types.js';
+import {
+  WS_OPCODE,
+  computeAcceptKey,
+  createWsFrameDecoder,
+  encodeWsCloseFrame,
+  encodeWsFrame,
+  sendWsJson,
+  validateUpgradeHeaders,
+} from './wsFrame.js';
 
 /**
  * 68-byte 1x1 transparent PNG returned to server Chromium when `blockServerMedia`
@@ -31,8 +43,142 @@ const TINY_PNG = Buffer.from(
   'base64'
 );
 
+const HTTP_STATUS_PHRASES: Record<number, string> = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  426: 'Upgrade Required',
+  500: 'Internal Server Error',
+  503: 'Service Unavailable',
+};
+
+/**
+ * Self-contained DOM + open Shadow DOM MutationObserver injected into pages and
+ * frames via Playwright's `addInitScript` / `evaluate`. MUST NOT capture any
+ * outer module-scope variables because Playwright serializes `.toString()`.
+ */
+function installDomMutationObserver(): void {
+  const winAny = window as unknown as {
+    __bibObserverInstalled?: boolean;
+    __bibMutationPing?: () => void;
+  };
+  if (winAny.__bibObserverInstalled) return;
+  winAny.__bibObserverInstalled = true;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const notify = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (typeof winAny.__bibMutationPing === 'function') {
+        try {
+          winAny.__bibMutationPing();
+        } catch {
+          // Ignore closed binding
+        }
+      }
+    }, 65);
+  };
+
+  const observedRoots = new WeakSet<Node>();
+  const obsOptions: MutationObserverInit = {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  };
+
+  let obs: MutationObserver | null = null;
+
+  const observeRoot = (root: Node | null | undefined) => {
+    if (!root || !obs || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    try {
+      obs.observe(root, obsOptions);
+    } catch {
+      // Ignore detached or non-observable nodes
+    }
+    if ('querySelectorAll' in root && typeof (root as ParentNode).querySelectorAll === 'function') {
+      try {
+        const all = (root as ParentNode).querySelectorAll('*');
+        for (let i = 0; i < all.length; i++) {
+          const sr = all[i]?.shadowRoot;
+          if (sr) observeRoot(sr);
+        }
+      } catch {
+        // Ignore shadow traversal errors
+      }
+    }
+  };
+
+  obs = new MutationObserver((mutations) => {
+    let shouldNotify = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (!m) continue;
+      if (m.type === 'childList' && m.addedNodes.length > 0) {
+        for (let j = 0; j < m.addedNodes.length; j++) {
+          const node = m.addedNodes[j];
+          if (node && node.nodeType === 1) {
+            const el = node as Element;
+            if (el.shadowRoot) observeRoot(el.shadowRoot);
+            try {
+              const descendants = el.querySelectorAll('*');
+              for (let k = 0; k < descendants.length; k++) {
+                const sr = descendants[k]?.shadowRoot;
+                if (sr) observeRoot(sr);
+              }
+            } catch {
+              // Ignore shadow traversal errors
+            }
+          }
+        }
+      }
+      // Ignore our own serialization marker attributes to prevent feedback loops
+      if (m.type === 'attributes' && m.attributeName && m.attributeName.startsWith('data-bib-')) {
+        continue;
+      }
+      shouldNotify = true;
+    }
+    if (shouldNotify) notify();
+  });
+
+  const proto = Element.prototype as Element & {
+    attachShadow: (init: ShadowRootInit) => ShadowRoot;
+  };
+  const origAttachShadow = proto.attachShadow as typeof proto.attachShadow & {
+    __bibShadowWrapped?: boolean;
+  };
+  if (origAttachShadow && !origAttachShadow.__bibShadowWrapped) {
+    const wrappedAttachShadow = function (this: Element, init: ShadowRootInit): ShadowRoot {
+      const root = origAttachShadow.call(this, init);
+      if (init && init.mode === 'open' && root) {
+        observeRoot(root);
+      }
+      return root;
+    };
+    (wrappedAttachShadow as unknown as { __bibShadowWrapped?: boolean }).__bibShadowWrapped = true;
+    proto.attachShadow = wrappedAttachShadow;
+  }
+
+  const startObserver = () => {
+    const target = document.documentElement || document;
+    if (!target) return;
+    observeRoot(target);
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startObserver);
+  } else {
+    startObserver();
+  }
+}
+
 interface LiveSession {
   id: string;
+  assetToken: string;
+  ownerId?: string;
   context: BrowserContext;
   page: Page;
   /** Stack of open pages (opener -> adopted popups) so self-closing OAuth popups and Back() work cleanly. */
@@ -45,6 +191,7 @@ interface LiveSession {
   snapshotInFlight: boolean;
   pendingSnapshotForce: boolean;
   lastSnapshotHash: string;
+  lastStylesHash: string;
   lastUrl: string;
   lastSentUrl: string;
   lastActivityAt: number;
@@ -54,6 +201,11 @@ interface LiveSession {
   actionQueue: Promise<void>;
   canvasInputQueue: Promise<void>;
   frameIdMap: Map<string, Frame>;
+  cdpSessions: Map<Page, CDPSession>;
+  pendingDialogs: Map<string, { dialog: Dialog; timer: NodeJS.Timeout }>;
+  pendingFileChoosers: Map<string, { chooser: FileChooser; timer: NodeJS.Timeout }>;
+  lastMutationPingAt: number;
+  mutationPingCount: number;
   sessionStorageByOrigin: Record<string, Record<string, string>>;
   blockServerMedia: boolean;
   popupPolicy: BibPopupPolicy;
@@ -79,6 +231,26 @@ interface LiveSession {
 export interface ResolvedServerConfig {
   wsPath: string;
   assetPath: string;
+  downloadPath: string;
+  sandbox: boolean;
+  allowMirrorScripts: boolean;
+  allowClientContextExport: boolean;
+  allowedOrigins?: string[];
+  authorizeAssetRequest?: BibServerOptions['authorizeAssetRequest'];
+  validateSubresources: boolean;
+  assetTimeoutMs: number;
+  maxAssetBytes: number;
+  maxUploadBytes: number;
+  maxViewport: { width: number; height: number };
+  ignoreHTTPSErrors: boolean;
+  proxy?: BibServerOptions['proxy'];
+  httpCredentials?: BibServerOptions['httpCredentials'];
+  timezoneId?: string;
+  extraHTTPHeaders?: Record<string, string>;
+  deviceScaleFactor?: number;
+  preserveWebGLDrawingBuffer: boolean;
+  onDialog?: BibServerOptions['onDialog'];
+  logger?: BibLogger;
   defaultViewport: { width: number; height: number };
   locale: string;
   colorScheme?: BibColorScheme;
@@ -104,9 +276,10 @@ export interface ResolvedServerConfig {
 
 function writeHttpRejection(socket: Duplex, statusCode: number, reason: string): void {
   if (socket.destroyed) return;
-  const body = reason || 'Rejected';
+  const body = (reason || 'Rejected').replace(/[\r\n]+/g, ' ').trim() || 'Rejected';
+  const phrase = HTTP_STATUS_PHRASES[statusCode] ?? 'Error';
   socket.write(
-    `HTTP/1.1 ${statusCode} ${reason}\r\n` +
+    `HTTP/1.1 ${statusCode} ${phrase}\r\n` +
       'Content-Type: text/plain; charset=utf-8\r\n' +
       `Content-Length: ${Buffer.byteLength(body)}\r\n` +
       'Connection: close\r\n\r\n' +
@@ -122,12 +295,17 @@ function writeHttpRejection(socket: Duplex, statusCode: number, reason: string):
 export class BibSessionManager {
   private readonly sessions = new Map<string, LiveSession>();
   private readonly idleReaperTimer: NodeJS.Timeout | null = null;
+  private readonly downloadStore: DownloadStore;
+  private pendingSessions = 0;
   private closed = false;
 
   constructor(
     private readonly pool: BrowserPool,
-    private readonly config: ResolvedServerConfig
+    private readonly config: ResolvedServerConfig,
+    downloadStore?: DownloadStore
   ) {
+    this.downloadStore = downloadStore ?? new DownloadStore({ downloadPath: this.config.downloadPath });
+
     if (this.config.idleTimeoutMs > 0) {
       const checkInterval = Math.max(10_000, Math.min(60_000, Math.floor(this.config.idleTimeoutMs / 4)));
       this.idleReaperTimer = setInterval(() => {
@@ -177,6 +355,20 @@ export class BibSessionManager {
     return true;
   }
 
+  handleBrowserDisconnect(): void {
+    this.config.logger?.error?.('Chromium process disconnected unexpectedly');
+    for (const session of Array.from(this.sessions.values())) {
+      if (session.socket && !session.socket.destroyed) {
+        sendWsJson(session.socket, {
+          type: 'error',
+          code: 'BROWSER_CRASHED',
+          message: 'Chromium process disconnected unexpectedly.',
+        });
+      }
+      this.destroySessionInternal(session, 'browser_crash', { code: 1011, reason: 'Browser crashed' });
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -186,6 +378,7 @@ export class BibSessionManager {
     for (const session of Array.from(this.sessions.values())) {
       this.destroySessionInternal(session, 'shutdown');
     }
+    this.downloadStore.close();
     await this.pool.close();
   }
 
@@ -193,7 +386,7 @@ export class BibSessionManager {
    * Handles a WebSocket HTTP upgrade request if it targets `config.wsPath`.
    * Returns `true` when claimed by `bib`, `false` otherwise.
    */
-  handleUpgrade(req: IncomingMessage, socket: Duplex): boolean {
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head?: Buffer): boolean {
     if (!req.url) return false;
     const pathname = req.url.split('?')[0];
     if (pathname !== this.config.wsPath) return false;
@@ -203,21 +396,33 @@ export class BibSessionManager {
       return true;
     }
 
-    const secKey = req.headers['sec-websocket-key'];
-    if (typeof secKey !== 'string' || !secKey) {
-      writeHttpRejection(socket, 400, 'Missing Sec-WebSocket-Key');
+    const headerCheck = validateUpgradeHeaders(req);
+    if (!headerCheck.ok) {
+      writeHttpRejection(socket, headerCheck.statusCode, headerCheck.reason);
       return true;
     }
 
-    void this.acceptUpgrade(req, socket, secKey);
+    // Check Origin allowlist when present (non-browser CLI/test clients may omit Origin).
+    if (this.config.allowedOrigins) {
+      const origin = req.headers.origin;
+      if (typeof origin === 'string' && !this.config.allowedOrigins.includes(origin)) {
+        writeHttpRejection(socket, 403, 'Origin not allowed');
+        return true;
+      }
+    }
+
+    void this.acceptUpgrade(req, socket, headerCheck.key, head);
     return true;
   }
 
   private emitLifecycle(event: BibSessionLifecycleEvent): void {
     try {
       this.config.onSessionEvent?.(event);
-    } catch {
-      // Never allow observer errors to break session execution
+    } catch (err) {
+      this.config.logger?.warn?.('onSessionEvent observer threw an error', {
+        eventType: event.type,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -225,54 +430,22 @@ export class BibSessionManager {
     if (!this.config.validateUrl) return true;
     try {
       return Boolean(await Promise.resolve(this.config.validateUrl(url, sessionId)));
-    } catch {
+    } catch (err) {
+      this.config.logger?.warn?.('validateUrl hook threw an error; blocking URL', {
+        sessionId,
+        url,
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
   }
 
-  private async acceptUpgrade(req: IncomingMessage, socket: Duplex, secKey: string): Promise<void> {
-    let forcedSessionId: string | undefined;
-
-    if (this.config.authorizeUpgrade) {
-      try {
-        const verdict = await Promise.resolve(this.config.authorizeUpgrade(req));
-        if (typeof verdict === 'boolean') {
-          if (!verdict) {
-            writeHttpRejection(socket, 401, 'Unauthorized');
-            return;
-          }
-        } else if (!verdict.allowed) {
-          writeHttpRejection(socket, verdict.statusCode ?? 401, verdict.reason ?? 'Unauthorized');
-          return;
-        } else if (verdict.sessionId) {
-          forcedSessionId = verdict.sessionId;
-        }
-      } catch {
-        writeHttpRejection(socket, 500, 'Authorization hook failed');
-        return;
-      }
-    }
-
-    if (socket.destroyed) return;
-
-    const parsedReq = new URL(req.url ?? this.config.wsPath, 'http://localhost');
-    const requestedSid = forcedSessionId ?? (parsedReq.searchParams.get('sid') || '');
-    const isResuming = Boolean(requestedSid && this.sessions.has(requestedSid));
-
-    if (!isResuming && this.sessions.size >= this.config.maxSessions) {
-      writeHttpRejection(socket, 503, 'Maximum concurrent sessions reached');
-      return;
-    }
-
-    const accept = computeAcceptKey(secKey);
-    socket.write(
-      'HTTP/1.1 101 Switching Protocols\r\n' +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
-    );
-
-    let session: LiveSession | null = null;
+  private attachSocketHandlers(
+    session: LiveSession,
+    req: IncomingMessage,
+    socket: Duplex,
+    head?: Buffer
+  ): void {
     let socketClosed = false;
 
     const send = (msg: ServerToClientMessage) => sendWsJson(socket, msg);
@@ -280,20 +453,19 @@ export class BibSessionManager {
     const onSocketDisconnect = () => {
       if (socketClosed) return;
       socketClosed = true;
-      if (session && !session.destroyed && session.socket === socket) {
+      if (!session.destroyed && session.socket === socket) {
         session.socket = null;
         this.emitLifecycle({
           type: 'disconnected',
           sessionId: session.id,
           graceMs: this.config.disconnectGraceMs,
         });
-        const detached = session;
         if (this.config.disconnectGraceMs <= 0) {
-          this.destroySessionInternal(detached, 'grace_expired');
+          this.destroySessionInternal(session, 'grace_expired');
         } else {
-          detached.graceTimer = setTimeout(() => {
-            if (!detached.destroyed && !detached.socket) {
-              this.destroySessionInternal(detached, 'grace_expired');
+          session.graceTimer = setTimeout(() => {
+            if (!session.destroyed && !session.socket) {
+              this.destroySessionInternal(session, 'grace_expired');
             }
           }, this.config.disconnectGraceMs);
         }
@@ -302,11 +474,11 @@ export class BibSessionManager {
     };
 
     const dispatch = (msg: ClientToServerMessage) => {
-      if (!session || session.destroyed) return;
+      if (session.destroyed) return;
       session.lastActivityAt = Date.now();
 
       // Control messages bypass the FIFO action queue so heartbeats, WebRTC
-      // signaling, and clean teardown remain responsive during navigations.
+      // signaling, dialog/file-chooser replies, and teardown never deadlock.
       if (
         msg.type === 'ping' ||
         msg.type === 'destroy' ||
@@ -314,7 +486,9 @@ export class BibSessionManager {
         msg.type === 'resize' ||
         msg.type === 'rtc_answer' ||
         msg.type === 'rtc_ice' ||
-        msg.type === 'stream_fallback'
+        msg.type === 'stream_fallback' ||
+        msg.type === 'dialog_response' ||
+        msg.type === 'file_chooser_response'
       ) {
         void this.handleClientMessage(session, req, msg);
         return;
@@ -329,16 +503,14 @@ export class BibSessionManager {
         msg.type === 'keyup' ||
         (msg.type === 'keydown' && msg.isCanvas)
       ) {
-        const target = session;
-        target.canvasInputQueue = target.canvasInputQueue
-          .then(() => this.handleCanvasInput(target, msg))
+        session.canvasInputQueue = session.canvasInputQueue
+          .then(() => this.handleCanvasInput(session, msg))
           .catch(() => {});
         return;
       }
 
-      const target = session;
-      target.actionQueue = target.actionQueue
-        .then(() => this.handleClientMessage(target, req, msg))
+      session.actionQueue = session.actionQueue
+        .then(() => this.handleClientMessage(session, req, msg))
         .catch(() => {});
     };
 
@@ -364,68 +536,182 @@ export class BibSessionManager {
           send({ type: 'error', code: 'WS_PROTOCOL_ERROR', message: reason });
         },
       },
-      this.config.maxWsPayloadBytes
+      this.config.maxWsPayloadBytes,
+      { requireMask: true }
     );
 
     socket.on('data', decode);
     socket.on('close', onSocketDisconnect);
     socket.on('error', onSocketDisconnect);
 
-    try {
-      // 1. Reattach transparently if the requested session is alive inside its grace window
-      const existing = requestedSid ? this.sessions.get(requestedSid) : undefined;
-      if (existing && !existing.destroyed) {
-        if (existing.graceTimer) {
-          clearTimeout(existing.graceTimer);
-          existing.graceTimer = null;
-        }
-        if (existing.socket && existing.socket !== socket && !existing.socket.destroyed) {
-          existing.socket.end();
-        }
-        existing.socket = socket;
-        existing.lastActivityAt = Date.now();
-        session = existing;
+    if (head && head.length > 0) {
+      decode(head);
+    }
+  }
 
-        this.emitLifecycle({ type: 'resumed', sessionId: existing.id });
+  private writeHandshakeSuccess(socket: Duplex, secKey: string): void {
+    const accept = computeAcceptKey(secKey);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+  }
 
-        send({
-          type: 'ready',
-          protocolVersion: BIB_PROTOCOL_VERSION,
-          sessionId: existing.id,
-          resumed: true,
-          url: existing.lastUrl || undefined,
-          canGoBack: existing.historyIndex > 0 || existing.pages.length > 1,
-          canGoForward: existing.historyIndex < existing.historyUrls.length - 1,
-          blockServerMedia: existing.blockServerMedia,
-          popupPolicy: existing.popupPolicy,
+  private async acceptUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    secKey: string,
+    head?: Buffer
+  ): Promise<void> {
+    let forcedSessionId: string | undefined;
+    let authOwnerId: string | undefined;
+
+    if (this.config.authorizeUpgrade) {
+      try {
+        const verdict = await Promise.resolve(this.config.authorizeUpgrade(req));
+        if (typeof verdict === 'boolean') {
+          if (!verdict) {
+            writeHttpRejection(socket, 401, 'Unauthorized');
+            return;
+          }
+        } else if (!verdict.allowed) {
+          writeHttpRejection(socket, verdict.statusCode ?? 401, verdict.reason ?? 'Unauthorized');
+          return;
+        } else {
+          if (verdict.sessionId) forcedSessionId = verdict.sessionId;
+          if (verdict.ownerId) authOwnerId = verdict.ownerId;
+        }
+      } catch (err) {
+        this.config.logger?.error?.('authorizeUpgrade hook failed', {
+          error: err instanceof Error ? err.message : String(err),
         });
-        await this.pushSnapshot(existing, true);
+        writeHttpRejection(socket, 500, 'Authorization hook failed');
+        return;
+      }
+    }
+
+    if (socket.destroyed) return;
+
+    const parsedReq = new URL(req.url ?? this.config.wsPath, 'http://localhost');
+    const clientRequestedSid = parsedReq.searchParams.get('sid') || '';
+    const lookupSid = forcedSessionId ?? clientRequestedSid;
+    const existing = lookupSid ? this.sessions.get(lookupSid) : undefined;
+
+    if (existing && !existing.destroyed) {
+      if (existing.ownerId && existing.ownerId !== authOwnerId) {
+        writeHttpRejection(socket, 403, 'Session owner mismatch');
         return;
       }
 
-      // 2. Boot a fresh isolated BrowserContext
-      const newId = requestedSid || `bib_${crypto.randomBytes(6).toString('hex')}`;
+      if (existing.graceTimer) {
+        clearTimeout(existing.graceTimer);
+        existing.graceTimer = null;
+      }
+      if (existing.socket && existing.socket !== socket && !existing.socket.destroyed) {
+        existing.socket.end();
+      }
+      existing.socket = socket;
+      existing.lastActivityAt = Date.now();
+
+      this.writeHandshakeSuccess(socket, secKey);
+      this.emitLifecycle({ type: 'resumed', sessionId: existing.id });
+
+      sendWsJson(socket, {
+        type: 'ready',
+        protocolVersion: BIB_PROTOCOL_VERSION,
+        sessionId: existing.id,
+        resumed: true,
+        url: existing.lastUrl || undefined,
+        canGoBack: existing.historyIndex > 0 || existing.pages.length > 1,
+        canGoForward: existing.historyIndex < existing.historyUrls.length - 1,
+        blockServerMedia: existing.blockServerMedia,
+        popupPolicy: existing.popupPolicy,
+      });
+
+      this.attachSocketHandlers(existing, req, socket, head);
+
+      const scrollPos = await this.pushSnapshot(existing, true);
+      if (
+        scrollPos &&
+        (scrollPos.scrollTop > 0 || scrollPos.scrollLeft > 0) &&
+        !existing.destroyed &&
+        existing.socket === socket
+      ) {
+        sendWsJson(socket, {
+          type: 'scroll_sync',
+          frameKey: 'f0',
+          bibId: null,
+          scrollTop: scrollPos.scrollTop,
+          scrollLeft: scrollPos.scrollLeft,
+        });
+      }
+      return;
+    }
+
+    if (this.sessions.size + this.pendingSessions >= this.config.maxSessions) {
+      writeHttpRejection(socket, 503, 'Maximum concurrent sessions reached');
+      return;
+    }
+
+    // Reserve capacity synchronously before any async browser context creation.
+    this.pendingSessions++;
+    let earlyClosed = false;
+    const onEarlyClose = () => {
+      earlyClosed = true;
+    };
+    socket.once('close', onEarlyClose);
+    socket.once('error', onEarlyClose);
+
+    let createdContext: BrowserContext | null = null;
+    let live: LiveSession | null = null;
+    let upgraded = false;
+
+    try {
+      // Never allow client-supplied `?sid=` to pick a brand-new session ID.
+      const newId = forcedSessionId || `bib_${crypto.randomBytes(16).toString('hex')}`;
       let initialContext: PortableUserContext | undefined;
       if (this.config.resolveInitialContext) {
-        const resolved = await Promise.resolve(this.config.resolveInitialContext(req, newId)).catch(() => null);
+        const resolved = await Promise.resolve(this.config.resolveInitialContext(req, newId)).catch((err) => {
+          this.config.logger?.warn?.('resolveInitialContext hook failed', {
+            sessionId: newId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        });
         if (resolved && isValidPortableContext(resolved)) {
           initialContext = resolved;
         }
       }
 
+      if (earlyClosed || socket.destroyed || this.closed) return;
+
       const { context, page, mediaBlockedCounter } = await this.createBrowserContext(
         newId,
         initialContext,
-        this.config.blockServerMedia
+        this.config.blockServerMedia,
+        this.config.colorScheme
       );
+      createdContext = context;
 
-      if (socketClosed || this.closed) {
-        void context.close().catch(() => {});
+      if (earlyClosed || socket.destroyed || this.closed) {
+        await context.close().catch(() => {});
+        createdContext = null;
         return;
       }
 
-      const live: LiveSession = {
+      if (this.sessions.has(newId)) {
+        await context.close().catch(() => {});
+        createdContext = null;
+        writeHttpRejection(socket, 503, 'Session conflict');
+        return;
+      }
+
+      const session: LiveSession = {
         id: newId,
+        assetToken: crypto.randomBytes(16).toString('hex'),
+        ...(authOwnerId ? { ownerId: authOwnerId } : {}),
         context,
         page,
         pages: [page],
@@ -437,6 +723,7 @@ export class BibSessionManager {
         snapshotInFlight: false,
         pendingSnapshotForce: false,
         lastSnapshotHash: '',
+        lastStylesHash: '',
         lastUrl: '',
         lastSentUrl: '',
         lastActivityAt: Date.now(),
@@ -446,6 +733,11 @@ export class BibSessionManager {
         actionQueue: Promise.resolve(),
         canvasInputQueue: Promise.resolve(),
         frameIdMap: new Map(),
+        cdpSessions: new Map(),
+        pendingDialogs: new Map(),
+        pendingFileChoosers: new Map(),
+        lastMutationPingAt: 0,
+        mutationPingCount: 0,
         sessionStorageByOrigin: initialContext ? { ...initialContext.sessionStorageByOrigin } : {},
         blockServerMedia: this.config.blockServerMedia,
         popupPolicy: this.config.popupPolicy,
@@ -467,80 +759,120 @@ export class BibSessionManager {
         destroyed: false,
       };
 
-      this.sessions.set(newId, live);
-      session = live;
+      live = session;
+      this.sessions.set(newId, session);
+      createdContext = null;
 
-      this.attachPopupHandler(live, context);
-      await this.attachPageHooks(live, page);
+      this.attachPopupHandler(session, context);
+      await this.attachPageHooks(session, page);
+
+      if (earlyClosed || socket.destroyed || this.closed) {
+        this.destroySessionInternal(session, this.closed ? 'shutdown' : 'grace_expired', false);
+        return;
+      }
+
+      socket.removeListener('close', onEarlyClose);
+      socket.removeListener('error', onEarlyClose);
+
+      this.writeHandshakeSuccess(socket, secKey);
+      upgraded = true;
 
       if (this.config.fallbackPollMs > 0) {
-        live.fallbackTimer = setInterval(() => {
-          if (live.socket && !live.socket.destroyed) {
-            void this.pushSnapshot(live, false);
+        session.fallbackTimer = setInterval(() => {
+          if (session.socket && !session.socket.destroyed) {
+            void this.pushSnapshot(session, false);
           }
         }, this.config.fallbackPollMs);
       }
 
       this.emitLifecycle({ type: 'created', sessionId: newId });
 
-      send({
+      sendWsJson(socket, {
         type: 'ready',
         protocolVersion: BIB_PROTOCOL_VERSION,
         sessionId: newId,
         resumed: false,
         canGoBack: false,
         canGoForward: false,
-        blockServerMedia: live.blockServerMedia,
-        popupPolicy: live.popupPolicy,
+        blockServerMedia: session.blockServerMedia,
+        popupPolicy: session.popupPolicy,
       });
+
+      this.attachSocketHandlers(session, req, socket, head);
     } catch (err) {
-      send({
-        type: 'error',
-        code: 'SESSION_INIT_FAILED',
-        message: err instanceof Error ? err.message : String(err),
+      this.config.logger?.error?.('Failed to initialize bib session', {
+        error: err instanceof Error ? err.message : String(err),
       });
+      if (live && !upgraded) {
+        this.destroySessionInternal(live, 'api', false);
+      } else if (createdContext) {
+        void createdContext.close().catch(() => {});
+      }
+      if (!upgraded) {
+        writeHttpRejection(socket, 500, 'Session init failed');
+      } else {
+        sendWsJson(socket, {
+          type: 'error',
+          code: 'SESSION_INIT_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      socket.removeListener('close', onEarlyClose);
+      socket.removeListener('error', onEarlyClose);
+      this.pendingSessions--;
     }
   }
 
   private async createBrowserContext(
     sessionId: string,
     initialContext: PortableUserContext | undefined,
-    blockServerMedia: boolean
+    blockServerMedia: boolean,
+    colorScheme?: BibColorScheme
   ): Promise<{ context: BrowserContext; page: Page; mediaBlockedCounter: { count: number } }> {
     const browser = await this.pool.acquire();
+    const effectiveColorScheme = colorScheme ?? this.config.colorScheme;
     const context = await browser.newContext({
       viewport: this.config.defaultViewport,
       locale: this.config.locale,
       userAgent: this.config.userAgent,
-      ...(this.config.colorScheme ? { colorScheme: this.config.colorScheme } : {}),
+      ignoreHTTPSErrors: this.config.ignoreHTTPSErrors,
+      ...(effectiveColorScheme ? { colorScheme: effectiveColorScheme } : {}),
+      ...(this.config.proxy ? { proxy: this.config.proxy } : {}),
+      ...(this.config.httpCredentials ? { httpCredentials: this.config.httpCredentials } : {}),
+      ...(this.config.timezoneId ? { timezoneId: this.config.timezoneId } : {}),
+      ...(this.config.extraHTTPHeaders ? { extraHTTPHeaders: this.config.extraHTTPHeaders } : {}),
+      ...(this.config.deviceScaleFactor !== undefined ? { deviceScaleFactor: this.config.deviceScaleFactor } : {}),
       ...(initialContext?.storageState ? { storageState: initialContext.storageState } : {}),
     });
 
     // Ensure WebGL contexts preserve their drawing buffer so live `<canvas>`
     // streaming (WebGL-accelerated RDP/VDI viewers) never captures black frames.
-    await context.addInitScript(() => {
-      try {
-        const proto = HTMLCanvasElement.prototype;
-        const origGetContext = proto.getContext;
-        if (origGetContext && !(origGetContext as unknown as { __bibWrapped?: boolean }).__bibWrapped) {
-          const wrapped = function (
-            this: HTMLCanvasElement,
-            contextId: string,
-            options?: Record<string, unknown>
-          ) {
-            if (contextId === 'webgl' || contextId === 'webgl2' || contextId === 'experimental-webgl') {
-              const merged = Object.assign({}, options || {}, { preserveDrawingBuffer: true });
-              return (origGetContext as Function).call(this, contextId, merged);
-            }
-            return (origGetContext as Function).call(this, contextId, options);
-          };
-          (wrapped as unknown as { __bibWrapped?: boolean }).__bibWrapped = true;
-          proto.getContext = wrapped as typeof proto.getContext;
+    if (this.config.preserveWebGLDrawingBuffer !== false) {
+      await context.addInitScript(() => {
+        try {
+          const proto = HTMLCanvasElement.prototype;
+          const origGetContext = proto.getContext;
+          if (origGetContext && !(origGetContext as unknown as { __bibWrapped?: boolean }).__bibWrapped) {
+            const wrapped = function (
+              this: HTMLCanvasElement,
+              contextId: string,
+              options?: Record<string, unknown>
+            ) {
+              if (contextId === 'webgl' || contextId === 'webgl2' || contextId === 'experimental-webgl') {
+                const merged = Object.assign({}, options || {}, { preserveDrawingBuffer: true });
+                return (origGetContext as Function).call(this, contextId, merged);
+              }
+              return (origGetContext as Function).call(this, contextId, options);
+            };
+            (wrapped as unknown as { __bibWrapped?: boolean }).__bibWrapped = true;
+            proto.getContext = wrapped as typeof proto.getContext;
+          }
+        } catch {
+          // Ignore restricted environments
         }
-      } catch {
-        // Ignore restricted environments
-      }
-    });
+      });
+    }
 
     // Inject saved sessionStorage entries per origin before any page script executes
     if (initialContext?.sessionStorageByOrigin && Object.keys(initialContext.sessionStorageByOrigin).length > 0) {
@@ -577,8 +909,11 @@ export class BibSessionManager {
           return;
         }
 
-        // Enforce optional server URL policy on document navigations (e.g. SSRF protection)
-        if (rType === 'document' && (reqUrl.startsWith('http://') || reqUrl.startsWith('https://'))) {
+        // Enforce optional server URL policy on document navigations (and subresources when enabled)
+        if (
+          (rType === 'document' || this.config.validateSubresources) &&
+          (reqUrl.startsWith('http://') || reqUrl.startsWith('https://'))
+        ) {
           const allowed = await this.isUrlAllowed(reqUrl, sessionId);
           if (!allowed) {
             await route.abort('blockedbyclient').catch(() => {});
@@ -646,7 +981,13 @@ export class BibSessionManager {
         if (this.config.onPopup) {
           const override = await Promise.resolve(
             this.config.onPopup({ sessionId: session.id, url: popupUrl, policy: effectivePolicy })
-          ).catch(() => undefined);
+          ).catch((err) => {
+            this.config.logger?.warn?.('onPopup hook threw an error', {
+              sessionId: session.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return undefined;
+          });
           if (override === 'same-page' || override === 'notify-only' || override === 'block') {
             effectivePolicy = override;
           }
@@ -688,9 +1029,9 @@ export class BibSessionManager {
         }
 
         session.pages.push(popup);
-        // Keep the page stack bounded (max 3 pages) so memory never grows unbounded
+        // Keep the page stack bounded (max 3 pages) while preserving the root opener at index 0
         while (session.pages.length > 3) {
-          const oldest = session.pages.shift();
+          const oldest = session.pages.splice(1, 1)[0];
           if (oldest && oldest !== popup && !oldest.isClosed()) {
             void oldest.close().catch(() => {});
           }
@@ -698,6 +1039,7 @@ export class BibSessionManager {
 
         session.page = popup;
         session.lastSnapshotHash = '';
+        session.lastStylesHash = '';
         session.mainDocEmbedBlocked = false;
         session.failedOffloadUrl = '';
         session.failedWebRtcKey = '';
@@ -724,6 +1066,7 @@ export class BibSessionManager {
               session.lastUrl = fallbackUrl;
               session.lastSentUrl = '';
               session.lastSnapshotHash = '';
+              session.lastStylesHash = '';
               void fallback.setViewportSize(session.viewport).catch(() => {});
               void this.pushSnapshot(session, true);
             }
@@ -760,8 +1103,11 @@ export class BibSessionManager {
           await this.installObserverNow(popup);
           await this.pushSnapshot(session, true);
         }
-      } catch {
-        // Ignore transient popup teardown errors
+      } catch (err) {
+        this.config.logger?.debug?.('Transient popup handling error', {
+          sessionId: session.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     });
   }
@@ -778,6 +1124,15 @@ export class BibSessionManager {
   private async attachCdpSubframeUnblocker(session: LiveSession, page: Page): Promise<void> {
     try {
       const cdp = await session.context.newCDPSession(page);
+      session.cdpSessions.set(page, cdp);
+      page.on('close', () => {
+        const stored = session.cdpSessions.get(page);
+        if (stored) {
+          session.cdpSessions.delete(page);
+          void stored.detach().catch(() => {});
+        }
+      });
+
       const tree = (await cdp.send('Page.getFrameTree').catch(() => null)) as {
         frameTree?: { frame?: { id?: string } };
       } | null;
@@ -816,6 +1171,13 @@ export class BibSessionManager {
             return;
           }
 
+          const contentLengthHeader = rawHeaders.find((h) => h.name.toLowerCase() === 'content-length');
+          const declaredLength = contentLengthHeader ? Number.parseInt(contentLengthHeader.value, 10) : 0;
+          if (Number.isFinite(declaredLength) && declaredLength > 5_000_000) {
+            await cdp.send('Fetch.continueResponse', { requestId: ev.requestId });
+            return;
+          }
+
           const bodyRes = await cdp.send('Fetch.getResponseBody', { requestId: ev.requestId });
           const filteredHeaders: Array<{ name: string; value: string }> = [];
           for (const h of rawHeaders) {
@@ -839,49 +1201,16 @@ export class BibSessionManager {
           await cdp.send('Fetch.continueResponse', { requestId: ev.requestId }).catch(() => {});
         }
       });
-    } catch {
-      // Non-Chromium or already-closed page; continue without CDP header stripping
+    } catch (err) {
+      this.config.logger?.debug?.('CDP subframe unblocker unavailable', {
+        sessionId: session.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
   private async installObserverNow(target: Page | Frame): Promise<void> {
-    await target
-      .evaluate(() => {
-        const winAny = window as unknown as {
-          __bibObserverInstalled?: boolean;
-          __bibMutationPing?: () => void;
-        };
-        if (winAny.__bibObserverInstalled) return;
-        winAny.__bibObserverInstalled = true;
-
-        let timer: ReturnType<typeof setTimeout> | null = null;
-        const notify = () => {
-          if (timer) return;
-          timer = setTimeout(() => {
-            timer = null;
-            if (typeof winAny.__bibMutationPing === 'function') {
-              try {
-                winAny.__bibMutationPing();
-              } catch {}
-            }
-          }, 65);
-        };
-
-        const target = document.documentElement || document;
-        if (!target) return;
-        const obs = new MutationObserver((mutations) => {
-          for (let i = 0; i < mutations.length; i++) {
-            const m = mutations[i]!;
-            if (m.type === 'attributes' && m.attributeName && m.attributeName.startsWith('data-bib-')) {
-              continue;
-            }
-            notify();
-            break;
-          }
-        });
-        obs.observe(target, { subtree: true, childList: true, attributes: true, characterData: true });
-      })
-      .catch(() => {});
+    await target.evaluate(installDomMutationObserver).catch(() => {});
   }
 
   private async attachPageHooks(session: LiveSession, page: Page): Promise<void> {
@@ -890,6 +1219,13 @@ export class BibSessionManager {
     try {
       await page.exposeFunction('__bibMutationPing', () => {
         if (session.destroyed || session.page !== page) return;
+        const now = Date.now();
+        if (now - session.lastMutationPingAt >= 1000) {
+          session.lastMutationPingAt = now;
+          session.mutationPingCount = 0;
+        }
+        session.mutationPingCount++;
+        if (session.mutationPingCount > 30) return;
         this.scheduleSnapshotPush(session, false, 65);
       });
     } catch {
@@ -906,57 +1242,7 @@ export class BibSessionManager {
       // Already exposed on this page
     }
 
-    await page.addInitScript(() => {
-      const winAny = window as unknown as {
-        __bibObserverInstalled?: boolean;
-        __bibMutationPing?: () => void;
-      };
-      if (winAny.__bibObserverInstalled) return;
-      winAny.__bibObserverInstalled = true;
-
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const notify = () => {
-        if (timer) return;
-        timer = setTimeout(() => {
-          timer = null;
-          if (typeof winAny.__bibMutationPing === 'function') {
-            try {
-              winAny.__bibMutationPing();
-            } catch {
-              // Ignore closed binding
-            }
-          }
-        }, 65);
-      };
-
-      const startObserver = () => {
-        const target = document.documentElement || document;
-        if (!target) return;
-        const obs = new MutationObserver((mutations) => {
-          for (let i = 0; i < mutations.length; i++) {
-            const m = mutations[i]!;
-            // Ignore our own serialization marker attributes to prevent feedback loops
-            if (m.type === 'attributes' && m.attributeName && m.attributeName.startsWith('data-bib-')) {
-              continue;
-            }
-            notify();
-            break;
-          }
-        });
-        obs.observe(target, {
-          subtree: true,
-          childList: true,
-          attributes: true,
-          characterData: true,
-        });
-      };
-
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', startObserver);
-      } else {
-        startObserver();
-      }
-    });
+    await page.addInitScript(installDomMutationObserver);
 
     page.on('domcontentloaded', () => {
       if (session.destroyed || session.page !== page) return;
@@ -975,8 +1261,19 @@ export class BibSessionManager {
       if (fr === page.mainFrame()) {
         const newUrl = fr.url();
         if (newUrl && newUrl !== 'about:blank') {
-          if (session.pendingHistoryMove === 'back' || session.pendingHistoryMove === 'forward') {
+          if (session.pendingHistoryMove === 'back') {
             session.pendingHistoryMove = null;
+            if (session.historyIndex > 0) {
+              session.historyIndex--;
+            }
+            if (session.historyIndex >= 0 && session.historyIndex < session.historyUrls.length) {
+              session.historyUrls[session.historyIndex] = newUrl;
+            }
+          } else if (session.pendingHistoryMove === 'forward') {
+            session.pendingHistoryMove = null;
+            if (session.historyIndex < session.historyUrls.length - 1) {
+              session.historyIndex++;
+            }
             if (session.historyIndex >= 0 && session.historyIndex < session.historyUrls.length) {
               session.historyUrls[session.historyIndex] = newUrl;
             }
@@ -1010,32 +1307,132 @@ export class BibSessionManager {
 
     page.on('download', (download) => {
       if (session.destroyed || session.page !== page) return;
+      const info = this.downloadStore.register(session.id, session.assetToken, download);
       sendWsJson(session.socket, {
         type: 'download',
-        filename: download.suggestedFilename(),
+        filename: info.filename,
         url: download.url(),
+        downloadId: info.downloadId,
+        downloadUrl: info.downloadUrl,
+      });
+    });
+
+    page.on('dialog', async (dialog) => {
+      const rawType = dialog.type();
+      const dialogType: BibDialogType =
+        rawType === 'alert' || rawType === 'confirm' || rawType === 'prompt' || rawType === 'beforeunload'
+          ? rawType
+          : 'alert';
+      const message = dialog.message();
+      const defaultValue = dialogType === 'prompt' ? dialog.defaultValue() : undefined;
+
+      if (session.destroyed || session.page !== page) {
+        await dialog.dismiss().catch(() => {});
+        return;
+      }
+
+      if (this.config.onDialog) {
+        try {
+          const decision = await Promise.resolve(
+            this.config.onDialog({
+              sessionId: session.id,
+              type: dialogType,
+              message,
+              ...(defaultValue !== undefined ? { defaultValue } : {}),
+            })
+          );
+          if (decision && decision !== 'client') {
+            if (decision.accept) {
+              await dialog.accept(decision.promptText).catch(() => {});
+            } else {
+              await dialog.dismiss().catch(() => {});
+            }
+            return;
+          }
+        } catch (err) {
+          this.config.logger?.warn?.('onDialog hook threw an error', {
+            sessionId: session.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      if (session.destroyed || !session.socket || session.socket.destroyed) {
+        await dialog.dismiss().catch(() => {});
+        return;
+      }
+
+      const dialogId = `dlg_${crypto.randomBytes(8).toString('hex')}`;
+      const timer = setTimeout(() => {
+        const pending = session.pendingDialogs.get(dialogId);
+        if (!pending) return;
+        session.pendingDialogs.delete(dialogId);
+        void pending.dialog.dismiss().catch(() => {});
+      }, 30_000);
+      session.pendingDialogs.set(dialogId, { dialog, timer });
+
+      sendWsJson(session.socket, {
+        type: 'dialog',
+        dialogId,
+        dialogType,
+        message,
+        ...(defaultValue !== undefined ? { defaultValue } : {}),
+      });
+    });
+
+    page.on('filechooser', async (chooser) => {
+      if (session.destroyed || session.page !== page || !session.socket || session.socket.destroyed) {
+        return;
+      }
+      const chooserId = `fc_${crypto.randomBytes(8).toString('hex')}`;
+      const accept = await chooser.element().getAttribute('accept').catch(() => null);
+      const timer = setTimeout(() => {
+        session.pendingFileChoosers.delete(chooserId);
+      }, 60_000);
+      session.pendingFileChoosers.set(chooserId, { chooser, timer });
+
+      sendWsJson(session.socket, {
+        type: 'file_chooser',
+        chooserId,
+        multiple: chooser.isMultiple(),
+        ...(accept ? { accept } : {}),
       });
     });
   }
 
   private async captureSessionStorage(session: LiveSession): Promise<void> {
     if (session.destroyed) return;
-    try {
-      const data = await session.page.evaluate(() => {
-        const origin = window.location.origin;
-        if (!origin || origin === 'null') return null;
-        const entries: Record<string, string> = {};
-        for (let i = 0; i < window.sessionStorage.length; i++) {
-          const k = window.sessionStorage.key(i);
-          if (k !== null) entries[k] = window.sessionStorage.getItem(k) ?? '';
+    const seenOrigins = new Map<string, Record<string, string>>();
+    for (const frame of session.page.frames()) {
+      if (frame.isDetached()) continue;
+      try {
+        const data = await frame.evaluate(() => {
+          const origin = window.location.origin;
+          if (!origin || origin === 'null') return null;
+          const entries: Record<string, string> = {};
+          for (let i = 0; i < window.sessionStorage.length; i++) {
+            const k = window.sessionStorage.key(i);
+            if (k !== null) entries[k] = window.sessionStorage.getItem(k) ?? '';
+          }
+          return { origin, entries };
+        });
+        if (!data) continue;
+        const existing = seenOrigins.get(data.origin);
+        if (existing) {
+          Object.assign(existing, data.entries);
+        } else {
+          seenOrigins.set(data.origin, { ...data.entries });
         }
-        return { origin, entries };
-      });
-      if (data && Object.keys(data.entries).length > 0) {
-        session.sessionStorageByOrigin[data.origin] = data.entries;
+      } catch {
+        // Ignore about:blank, opaque origins, or mid-navigation execution context destruction
       }
-    } catch {
-      // Ignore about:blank or mid-navigation execution context destruction
+    }
+    for (const [origin, entries] of seenOrigins) {
+      if (Object.keys(entries).length === 0) {
+        delete session.sessionStorageByOrigin[origin];
+      } else {
+        session.sessionStorageByOrigin[origin] = entries;
+      }
     }
   }
 
@@ -1078,11 +1475,14 @@ export class BibSessionManager {
     }, delayMs);
   }
 
-  private async pushSnapshot(session: LiveSession, force = false): Promise<void> {
-    if (session.destroyed || !session.socket || session.socket.destroyed) return;
+  private async pushSnapshot(
+    session: LiveSession,
+    force = false
+  ): Promise<{ scrollTop: number; scrollLeft: number } | null> {
+    if (session.destroyed || !session.socket || session.socket.destroyed) return null;
     if (session.snapshotInFlight) {
       if (force) session.pendingSnapshotForce = true;
-      return;
+      return null;
     }
 
     session.snapshotInFlight = true;
@@ -1092,7 +1492,13 @@ export class BibSessionManager {
       session.frameIdMap.clear();
       const snap = await serializeFrameRecursive(
         session.page.mainFrame(),
-        { sessionId: session.id, assetPath: this.config.assetPath, canvasQuality: session.canvasQuality },
+        {
+          sessionId: session.id,
+          assetPath: this.config.assetPath,
+          assetToken: session.assetToken,
+          canvasQuality: session.canvasQuality,
+          allowMirrorScripts: this.config.allowMirrorScripts,
+        },
         session.frameIdMap,
         0,
         'f0'
@@ -1100,7 +1506,7 @@ export class BibSessionManager {
 
       // Avoid wiping the client viewport with an empty body while a new page or about:blank popup is still loading
       if ((snap.readyState === 'loading' || snap.url === 'about:blank') && snap.bodyHtml.trim().length < 20) {
-        return;
+        return null;
       }
 
       // Activate, offload, or deactivate adaptive `<canvas>` live streaming strictly
@@ -1108,41 +1514,59 @@ export class BibSessionManager {
       void this.syncCanvasStreamState(session, snap.hasStreamCanvas, snap.primaryStreamCanvas, snap.url);
 
       const styleHashInput = snap.styles.map((s) => `${s.key}|${s.media ?? ''}|${s.content}`).join('\n');
+      const styleHash = crypto.createHash('md5').update(styleHashInput).digest('hex');
       const hash = crypto
         .createHash('md5')
-        .update(`${snap.url}\n${snap.htmlClass}\n${snap.bodyClass}\n${styleHashInput}\n${snap.bodyHtml}`)
+        .update(
+          `${snap.url}\n${snap.title}\n${snap.htmlClass}\n${snap.htmlStyle}\n${snap.bodyClass}\n${snap.bodyStyle}\n${styleHashInput}\n${snap.bodyHtml}`
+        )
         .digest('hex');
 
       const isNavigation = snap.url !== session.lastSentUrl;
 
       if (force || isNavigation || hash !== session.lastSnapshotHash) {
+        const stylesUnchanged = !force && !isNavigation && styleHash === session.lastStylesHash;
+        session.lastStylesHash = styleHash;
         session.lastSnapshotHash = hash;
         session.lastUrl = snap.url;
         session.lastSentUrl = snap.url;
 
-        const bytes = Buffer.byteLength(snap.bodyHtml, 'utf8') + Buffer.byteLength(styleHashInput, 'utf8');
-        sendWsJson(session.socket, {
-          type: 'snapshot',
-          isNavigation,
-          url: snap.url,
-          title: snap.title,
-          canGoBack: session.historyIndex > 0 || session.pages.length > 1,
-          canGoForward: session.historyIndex < session.historyUrls.length - 1,
-          htmlClass: snap.htmlClass,
-          htmlStyle: snap.htmlStyle,
-          bodyClass: snap.bodyClass,
-          bodyStyle: snap.bodyStyle,
-          styles: snap.styles,
-          bodyHtml: snap.bodyHtml,
-          frameKey: 'f0',
-          nodeCount: snap.nodeCount,
-          bytes,
-          serializeMs: Math.round(performance.now() - t0),
-          mediaBlockedCount: session.mediaBlockedCount,
-        });
+        const bytes =
+          Buffer.byteLength(snap.bodyHtml, 'utf8') +
+          (stylesUnchanged ? 0 : Buffer.byteLength(styleHashInput, 'utf8'));
+        sendWsJson(
+          session.socket,
+          {
+            type: 'snapshot',
+            isNavigation,
+            url: snap.url,
+            title: snap.title,
+            canGoBack: session.historyIndex > 0 || session.pages.length > 1,
+            canGoForward: session.historyIndex < session.historyUrls.length - 1,
+            htmlClass: snap.htmlClass,
+            htmlStyle: snap.htmlStyle,
+            bodyClass: snap.bodyClass,
+            bodyStyle: snap.bodyStyle,
+            styles: stylesUnchanged ? [] : snap.styles,
+            ...(stylesUnchanged ? { stylesUnchanged: true } : {}),
+            bodyHtml: snap.bodyHtml,
+            frameKey: 'f0',
+            nodeCount: snap.nodeCount,
+            bytes,
+            serializeMs: Math.round(performance.now() - t0),
+            mediaBlockedCount: session.mediaBlockedCount,
+          },
+          { droppable: !force && !isNavigation }
+        );
       }
-    } catch {
-      // Transient error while page is navigating; next load or mutation event will resync
+
+      return { scrollTop: snap.scrollTop, scrollLeft: snap.scrollLeft };
+    } catch (err) {
+      this.config.logger?.debug?.('Snapshot serialization skipped', {
+        sessionId: session.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
     } finally {
       session.snapshotInFlight = false;
       if (session.pendingSnapshotForce && !session.destroyed) {
@@ -1174,7 +1598,10 @@ export class BibSessionManager {
     if (!rtc.frame.isDetached()) {
       await rtc.frame
         .evaluate((id: string) => {
-          const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> }).__bibRtcPeers;
+          const peersKey = Symbol.for('bib.rtcPeers');
+          const peers = (window as unknown as Record<symbol, Record<string, RTCPeerConnection> | undefined>)[
+            peersKey
+          ];
           const pc = peers?.[id];
           if (pc) {
             try {
@@ -1201,12 +1628,13 @@ export class BibSessionManager {
     target: { frameKey: string; bibId: string; width: number; height: number },
     pageUrl: string
   ): Promise<boolean> {
+    if (!isSafeBibId(target.bibId)) return false;
     const frame = session.frameIdMap.get(target.frameKey) || session.page.mainFrame();
     if (!frame || frame.isDetached()) return false;
 
     await this.closeActiveRtc(session);
     const streamId = `rtc_${crypto.randomBytes(4).toString('hex')}`;
-    const fps = Math.max(10, Math.min(30, session.canvasStreamFps > 0 ? Math.max(20, session.canvasStreamFps) : 24));
+    const fps = Math.max(1, Math.min(30, session.canvasStreamFps));
     const iceServers = this.config.streamIceServers;
 
     try {
@@ -1235,13 +1663,17 @@ export class BibSessionManager {
           if (!stream || stream.getVideoTracks().length === 0) return null;
 
           const winAny = window as unknown as {
-            __bibRtcPeers?: Record<string, RTCPeerConnection>;
             __bibRtcIce?: (sid: string, c: Record<string, unknown>) => void;
-          };
-          if (!winAny.__bibRtcPeers) winAny.__bibRtcPeers = {};
+          } & Record<symbol, Record<string, RTCPeerConnection> | undefined>;
+          const peersKey = Symbol.for('bib.rtcPeers');
+          let peers = winAny[peersKey];
+          if (!peers) {
+            peers = {};
+            winAny[peersKey] = peers;
+          }
 
           const pc = new RTCPeerConnection({ iceServers: servers });
-          winAny.__bibRtcPeers[id] = pc;
+          peers[id] = pc;
           pc.onicecandidate = (ev) => {
             if (ev.candidate && typeof winAny.__bibRtcIce === 'function') {
               try {
@@ -1275,13 +1707,25 @@ export class BibSessionManager {
             }
           }
           const desc = await pc.createOffer();
-          // Raise initial WebRTC start bitrate so frame 1 is native resolution (no 300kbps slow-start blur)
+          // Raise initial WebRTC start bitrate only on VP8/VP9/AV1 video codec fmtp lines
+          // so frame 1 is native resolution without mutating audio/RTX/RED parameters.
           let sdp = desc.sdp || '';
           if (sdp) {
-            sdp = sdp.replace(/(a=fmtp:\d+ .*)\r?\n/g, (line, body: string) => {
-              if (body.includes('x-google-start-bitrate')) return line;
-              return `${body};x-google-start-bitrate=2500;x-google-min-bitrate=1000;x-google-max-bitrate=5000\r\n`;
-            });
+            const videoPts = new Set<string>();
+            const rtpmapRe = /^a=rtpmap:(\d+)\s+(VP8|VP9|AV1)\//gim;
+            let match: RegExpExecArray | null;
+            while ((match = rtpmapRe.exec(sdp)) !== null) {
+              if (match[1]) videoPts.add(match[1]);
+            }
+            if (videoPts.size > 0) {
+              sdp = sdp.replace(
+                /^(a=fmtp:(\d+)\s+.*)(\r?\n)/gm,
+                (line, body: string, pt: string, eol: string) => {
+                  if (!videoPts.has(pt) || body.includes('x-google-start-bitrate')) return line;
+                  return `${body};x-google-start-bitrate=2500;x-google-min-bitrate=1000;x-google-max-bitrate=5000${eol}`;
+                }
+              );
+            }
           }
           await pc.setLocalDescription({ type: desc.type, sdp }).catch(async () => {
             await pc.setLocalDescription(desc);
@@ -1306,7 +1750,11 @@ export class BibSessionManager {
         ...(iceServers.length > 0 ? { iceServers } : {}),
       });
       return true;
-    } catch {
+    } catch (err) {
+      this.config.logger?.debug?.('WebRTC offer setup failed; falling back to canvas frames', {
+        sessionId: session.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
       return false;
     }
   }
@@ -1552,6 +2000,7 @@ export class BibSessionManager {
           .catch(() => [] as CanvasCaptureItem[]);
 
         for (const item of items) {
+          if (!isSafeBibId(item.bibId)) continue;
           foundAnyCanvas = true;
           let dataUrl = item.dataUrl;
 
@@ -1576,14 +2025,18 @@ export class BibSessionManager {
           if (session.lastCanvasHashes.get(cacheKey) !== hash) {
             session.lastCanvasHashes.set(cacheKey, hash);
             anyChanged = true;
-            sendWsJson(session.socket, {
-              type: 'canvas_frame',
-              frameKey: fKey,
-              bibId: item.bibId,
-              dataUrl,
-              width: item.width,
-              height: item.height,
-            });
+            sendWsJson(
+              session.socket,
+              {
+                type: 'canvas_frame',
+                frameKey: fKey,
+                bibId: item.bibId,
+                dataUrl,
+                width: item.width,
+                height: item.height,
+              },
+              { droppable: true }
+            );
           }
         }
       }
@@ -1609,7 +2062,7 @@ export class BibSessionManager {
     s: LiveSession,
     msg: { bibId?: string | null; frameKey?: string; relX?: number; relY?: number; x?: number; y?: number }
   ): Promise<{ px: number; py: number } | null> {
-    if (msg.bibId && typeof msg.relX === 'number' && typeof msg.relY === 'number') {
+    if (msg.bibId && isSafeBibId(msg.bibId) && typeof msg.relX === 'number' && typeof msg.relY === 'number') {
       const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
       try {
         const box = await targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first().boundingBox({ timeout: 800 });
@@ -1698,7 +2151,8 @@ export class BibSessionManager {
 
   private destroySessionInternal(
     session: LiveSession,
-    reason: Extract<BibSessionLifecycleEvent, { type: 'destroyed' }>['reason']
+    reason: Extract<BibSessionLifecycleEvent, { type: 'destroyed' }>['reason'],
+    closeFrame?: { code: number; reason?: string } | false
   ): void {
     if (session.destroyed) return;
     session.destroyed = true;
@@ -1709,11 +2163,33 @@ export class BibSessionManager {
     if (session.fallbackTimer) clearInterval(session.fallbackTimer);
     if (session.mutationDebounceTimer) clearTimeout(session.mutationDebounceTimer);
     if (session.canvasStreamTimer) clearTimeout(session.canvasStreamTimer);
+
+    for (const pending of session.pendingDialogs.values()) {
+      clearTimeout(pending.timer);
+      void pending.dialog.dismiss().catch(() => {});
+    }
+    session.pendingDialogs.clear();
+
+    for (const pending of session.pendingFileChoosers.values()) {
+      clearTimeout(pending.timer);
+    }
+    session.pendingFileChoosers.clear();
+
+    for (const cdp of session.cdpSessions.values()) {
+      void cdp.detach().catch(() => {});
+    }
+    session.cdpSessions.clear();
+
+    this.downloadStore.cleanupSession(session.id);
+
     session.activeRtc = null;
     session.lastCanvasHashes.clear();
 
     void session.context.close().catch(() => {});
     if (session.socket && !session.socket.destroyed) {
+      if (closeFrame !== false) {
+        session.socket.write(encodeWsCloseFrame(closeFrame?.code ?? 1000, closeFrame?.reason));
+      }
       session.socket.end();
     }
 
@@ -1735,6 +2211,70 @@ export class BibSessionManager {
         }
         case 'destroy': {
           this.destroySessionInternal(s, 'client');
+          return;
+        }
+        case 'dialog_response': {
+          const pending = s.pendingDialogs.get(msg.dialogId);
+          if (!pending) return;
+          s.pendingDialogs.delete(msg.dialogId);
+          clearTimeout(pending.timer);
+          if (msg.accept) {
+            await pending.dialog.accept(msg.promptText).catch(() => {});
+          } else {
+            await pending.dialog.dismiss().catch(() => {});
+          }
+          return;
+        }
+        case 'file_chooser_response': {
+          const pending = s.pendingFileChoosers.get(msg.chooserId);
+          if (!pending) return;
+          s.pendingFileChoosers.delete(msg.chooserId);
+          clearTimeout(pending.timer);
+          if (msg.cancelled || msg.files.length === 0) {
+            await pending.chooser.setFiles([]).catch(() => {});
+            return;
+          }
+          let totalBytes = 0;
+          const decodedFiles: Array<{ name: string; mimeType: string; buffer: Buffer }> = [];
+          for (const f of msg.files) {
+            const buffer = Buffer.from(f.dataBase64, 'base64');
+            totalBytes += buffer.length;
+            if (totalBytes > this.config.maxUploadBytes) {
+              sendWsJson(s.socket, {
+                type: 'error',
+                code: 'UPLOAD_TOO_LARGE',
+                message: `Upload exceeds maximum size of ${this.config.maxUploadBytes} bytes.`,
+              });
+              return;
+            }
+            const safeName = path.basename(f.name || 'file').replace(/[\r\n\0]/g, '_') || 'file';
+            decodedFiles.push({
+              name: safeName,
+              mimeType: f.mimeType || 'application/octet-stream',
+              buffer,
+            });
+          }
+          await pending.chooser.setFiles(decodedFiles).catch((err) => {
+            this.config.logger?.warn?.('fileChooser.setFiles failed', {
+              sessionId: s.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+          return;
+        }
+        case 'clipboard_write': {
+          const wrote = await s.page
+            .evaluate(async (text: string) => {
+              if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(text);
+                return true;
+              }
+              return false;
+            }, msg.text)
+            .catch(() => false);
+          if (!wrote) {
+            await s.page.keyboard.insertText(msg.text).catch(() => {});
+          }
           return;
         }
         case 'set_options': {
@@ -1788,8 +2328,10 @@ export class BibSessionManager {
             await s.activeRtc.frame
               .evaluate(
                 async ({ id, sdp }: { id: string; sdp: string }) => {
-                  const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> })
-                    .__bibRtcPeers;
+                  const peersKey = Symbol.for('bib.rtcPeers');
+                  const peers = (
+                    window as unknown as Record<symbol, Record<string, RTCPeerConnection> | undefined>
+                  )[peersKey];
                   const pc = peers?.[id];
                   if (pc) {
                     await pc.setRemoteDescription({ type: 'answer', sdp });
@@ -1806,8 +2348,10 @@ export class BibSessionManager {
             await s.activeRtc.frame
               .evaluate(
                 async ({ id, cand }: { id: string; cand: Record<string, unknown> }) => {
-                  const peers = (window as unknown as { __bibRtcPeers?: Record<string, RTCPeerConnection> })
-                    .__bibRtcPeers;
+                  const peersKey = Symbol.for('bib.rtcPeers');
+                  const peers = (
+                    window as unknown as Record<symbol, Record<string, RTCPeerConnection> | undefined>
+                  )[peersKey];
                   const pc = peers?.[id];
                   if (pc) {
                     await pc.addIceCandidate(cand as RTCIceCandidateInit);
@@ -1834,14 +2378,22 @@ export class BibSessionManager {
         case 'resize': {
           if (msg.width && msg.height) {
             s.viewport = {
-              width: Math.max(320, Math.min(1920, Math.round(msg.width))),
-              height: Math.max(240, Math.min(1200, Math.round(msg.height))),
+              width: Math.max(320, Math.min(this.config.maxViewport.width, Math.round(msg.width))),
+              height: Math.max(240, Math.min(this.config.maxViewport.height, Math.round(msg.height))),
             };
             await s.page.setViewportSize(s.viewport);
           }
           return;
         }
         case 'export_context': {
+          if (!this.config.allowClientContextExport) {
+            sendWsJson(s.socket, {
+              type: 'error',
+              code: 'EXPORT_DISABLED',
+              message: 'Client context export is disabled by server policy.',
+            });
+            return;
+          }
           const exported = await this.buildPortableContext(s);
           const cookieCount = exported.storageState.cookies.length;
           const originCount = exported.storageState.origins.length;
@@ -1876,8 +2428,11 @@ export class BibSessionManager {
           const { context: newCtx, page: newPage } = await this.createBrowserContext(
             s.id,
             msg.context,
-            s.blockServerMedia
+            s.blockServerMedia,
+            s.colorScheme
           );
+          await newPage.setViewportSize(s.viewport).catch(() => {});
+
           s.context = newCtx;
           s.page = newPage;
           s.pages = [newPage];
@@ -1887,6 +2442,7 @@ export class BibSessionManager {
           await this.syncCanvasStreamState(s, false, undefined, '');
           s.sessionStorageByOrigin = { ...msg.context.sessionStorageByOrigin };
           s.lastSnapshotHash = '';
+          s.lastStylesHash = '';
           s.lastUrl = '';
           s.lastSentUrl = '';
           s.historyUrls = [];
@@ -1926,7 +2482,11 @@ export class BibSessionManager {
         case 'navigate': {
           let target = msg.url.trim();
           if (target.startsWith('/')) {
-            target = `http://${req.headers.host || 'localhost'}${target}`;
+            const rawHost = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+            const isValidHost =
+              /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(rawHost) ||
+              /^\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(rawHost);
+            target = `http://${isValidHost ? rawHost : 'localhost'}${target}`;
           } else if (!target.startsWith('http://') && !target.startsWith('https://')) {
             target = `https://${target}`;
           }
@@ -1951,21 +2511,24 @@ export class BibSessionManager {
           return;
         }
         case 'back': {
-          if (s.historyIndex > 0) {
-            s.historyIndex--;
-            s.pendingHistoryMove = 'back';
-          }
+          const moveWasConsumed = () => s.pendingHistoryMove === null;
+          s.pendingHistoryMove = 'back';
           const wentBack = await s.page.goBack({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => null);
+          const movedInEvent = moveWasConsumed();
           s.pendingHistoryMove = null;
-          // If the active page was an adopted popup with no earlier tab history, return to its opener page!
-          if (!wentBack && s.pages.length > 1) {
+          if (wentBack) {
+            if (!movedInEvent && s.historyIndex > 0) s.historyIndex--;
+          } else if (s.pages.length > 1) {
+            // If the active page was an adopted popup with no earlier tab history, return to its opener page!
             const popped = s.pages.pop();
             const opener = s.pages[s.pages.length - 1];
             if (opener && !opener.isClosed()) {
               s.page = opener;
+              if (!movedInEvent && s.historyIndex > 0) s.historyIndex--;
               s.lastUrl = opener.url();
               s.lastSentUrl = '';
               s.lastSnapshotHash = '';
+              s.lastStylesHash = '';
               await opener.setViewportSize(s.viewport).catch(() => {});
               if (popped && !popped.isClosed()) {
                 void popped.close().catch(() => {});
@@ -1978,22 +2541,24 @@ export class BibSessionManager {
         }
         case 'forward': {
           const targetUrl = s.historyIndex < s.historyUrls.length - 1 ? s.historyUrls[s.historyIndex + 1] : undefined;
-          if (s.historyIndex < s.historyUrls.length - 1) {
-            s.historyIndex++;
-            s.pendingHistoryMove = 'forward';
-          }
+          const moveWasConsumed = () => s.pendingHistoryMove === null;
+          s.pendingHistoryMove = 'forward';
           const wentForward = await s.page
             .goForward({ waitUntil: 'domcontentloaded', timeout: 10_000 })
             .catch(() => null);
-          // If the forward entry came from an adopted popup that was closed on Back, re-open its URL cleanly
-          if (
-            !wentForward &&
+          let movedInEvent = moveWasConsumed();
+          if (wentForward) {
+            if (!movedInEvent && s.historyIndex < s.historyUrls.length - 1) s.historyIndex++;
+          } else if (
             targetUrl &&
             targetUrl !== s.page.url() &&
             (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) &&
             (await this.isUrlAllowed(targetUrl, s.id))
           ) {
+            // If the forward entry came from an adopted popup that was closed on Back, re-open its URL cleanly
             await s.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+            movedInEvent = moveWasConsumed();
+            if (!movedInEvent && s.historyIndex < s.historyUrls.length - 1) s.historyIndex++;
           }
           s.pendingHistoryMove = null;
           await s.page.waitForTimeout(200);
@@ -2011,6 +2576,7 @@ export class BibSessionManager {
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           const clickOpts = { timeout: 3000 };
           if (msg.bibId) {
+            if (!isSafeBibId(msg.bibId)) return;
             const loc = targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first();
             const act = msg.type === 'dblclick' ? () => loc.dblclick(clickOpts) : () => loc.click(clickOpts);
             await act().catch(async () => {
@@ -2028,13 +2594,14 @@ export class BibSessionManager {
           return;
         }
         case 'hover': {
-          if (!msg.bibId) return;
+          if (!msg.bibId || !isSafeBibId(msg.bibId)) return;
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           await targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first().hover({ timeout: 1500 }).catch(() => {});
           this.scheduleSnapshotPush(s, false, 120);
           return;
         }
         case 'input': {
+          if (!isSafeBibId(msg.bibId)) return;
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           const loc = targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first();
           const value = String(msg.value ?? '');
@@ -2054,9 +2621,12 @@ export class BibSessionManager {
           return;
         }
         case 'change': {
+          if (!isSafeBibId(msg.bibId)) return;
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           const loc = targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first();
-          if (msg.tag === 'select' && typeof msg.value === 'string') {
+          if (msg.tag === 'select' && Array.isArray(msg.values)) {
+            await loc.selectOption(msg.values, { timeout: 3000 }).catch(() => {});
+          } else if (msg.tag === 'select' && typeof msg.value === 'string') {
             await loc.selectOption(msg.value, { timeout: 3000 }).catch(() => {});
           } else if (typeof msg.checked === 'boolean') {
             await loc.setChecked(msg.checked, { timeout: 3000 }).catch(() => {});
@@ -2066,22 +2636,32 @@ export class BibSessionManager {
           return;
         }
         case 'keydown': {
+          const key = String(msg.key || '');
+          if (!key) return;
+          const mods: string[] = [];
+          if (msg.ctrlKey && key !== 'Control') mods.push('Control');
+          if (msg.altKey && key !== 'Alt') mods.push('Alt');
+          if (msg.shiftKey && key !== 'Shift' && key.length > 1) mods.push('Shift');
+          if (msg.metaKey && key !== 'Meta') mods.push('Meta');
+          const chord = mods.length > 0 ? [...mods, key].join('+') : key;
+
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           let pressedViaLocator = false;
           if (msg.bibId) {
+            if (!isSafeBibId(msg.bibId)) return;
             const loc = targetFrame.locator(`[data-bib-id="${msg.bibId}"]`).first();
             if (typeof msg.value === 'string') {
               await loc.fill(msg.value, { timeout: 2000 }).catch(() => {});
             }
             await loc
-              .press(String(msg.key), { timeout: 2000 })
+              .press(chord, { timeout: 2000 })
               .then(() => {
                 pressedViaLocator = true;
               })
               .catch(() => {});
           }
           if (!pressedViaLocator) {
-            await s.page.keyboard.press(String(msg.key)).catch(() => {});
+            await s.page.keyboard.press(chord).catch(() => {});
           }
           await s.page.waitForTimeout(450);
           await this.pushSnapshot(s, false);
@@ -2090,6 +2670,7 @@ export class BibSessionManager {
         case 'scroll': {
           const targetFrame = (msg.frameKey && s.frameIdMap.get(msg.frameKey)) || s.page.mainFrame();
           if (msg.bibId) {
+            if (!isSafeBibId(msg.bibId)) return;
             await targetFrame
               .locator(`[data-bib-id="${msg.bibId}"]`)
               .first()
@@ -2115,10 +2696,12 @@ export class BibSessionManager {
         }
       }
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.config.logger?.warn?.('Action warning', { sessionId: s.id, action: msg.type, error: message });
       sendWsJson(s.socket, {
         type: 'log',
         level: 'warn',
-        message: `Action "${msg.type}" warning: ${err instanceof Error ? err.message : String(err)}`,
+        message: `Action "${msg.type}" warning: ${message}`,
       });
     }
   }
@@ -2133,6 +2716,26 @@ export function resolveServerConfig(options: BibServerOptions): ResolvedServerCo
   return {
     wsPath: normalizePath(options.wsPath, '/__bib_ws__'),
     assetPath: normalizePath(options.assetPath, '/__bib_asset__'),
+    downloadPath: normalizePath(options.downloadPath, '/__bib_download__'),
+    sandbox: options.sandbox ?? false,
+    allowMirrorScripts: options.allowMirrorScripts ?? false,
+    allowClientContextExport: options.allowClientContextExport ?? true,
+    allowedOrigins: options.allowedOrigins,
+    authorizeAssetRequest: options.authorizeAssetRequest,
+    validateSubresources: options.validateSubresources ?? false,
+    assetTimeoutMs: options.assetTimeoutMs ?? 15_000,
+    maxAssetBytes: options.maxAssetBytes ?? 25 * 1024 * 1024,
+    maxUploadBytes: options.maxUploadBytes ?? 10 * 1024 * 1024,
+    maxViewport: options.maxViewport ?? { width: 3840, height: 2160 },
+    ignoreHTTPSErrors: options.ignoreHTTPSErrors ?? false,
+    proxy: options.proxy,
+    httpCredentials: options.httpCredentials,
+    timezoneId: options.timezoneId,
+    extraHTTPHeaders: options.extraHTTPHeaders,
+    deviceScaleFactor: options.deviceScaleFactor,
+    preserveWebGLDrawingBuffer: options.preserveWebGLDrawingBuffer ?? true,
+    onDialog: options.onDialog,
+    logger: options.logger,
     defaultViewport: options.defaultViewport ?? { width: 1280, height: 800 },
     locale: options.locale ?? 'en-US',
     colorScheme: options.colorScheme,

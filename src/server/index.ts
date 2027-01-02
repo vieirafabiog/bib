@@ -2,13 +2,23 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { handleAssetRequest } from './assetProxy.js';
 import { BrowserPool } from './browserPool.js';
+import { DownloadStore } from './downloadStore.js';
 import { BibSessionManager, resolveServerConfig } from './sessionManager.js';
 import type { BibServer, BibServerOptions, HttpServerLike } from './types.js';
 
 export { BIB_PROTOCOL_VERSION } from '../protocol/index.js';
 export { rewriteCssUrls } from './assetProxy.js';
-export { computeAcceptKey, createWsFrameDecoder, encodeWsFrame, WS_OPCODE } from './wsFrame.js';
+export { createUrlValidator, isPrivateIpAddress, type BibUrlValidatorOptions } from './ssrf.js';
+export {
+  computeAcceptKey,
+  createWsFrameDecoder,
+  encodeWsCloseFrame,
+  encodeWsFrame,
+  validateUpgradeHeaders,
+  WS_OPCODE,
+} from './wsFrame.js';
 export type {
+  BibLogger,
   BibServer,
   BibServerOptions,
   BibServerStats,
@@ -29,7 +39,7 @@ export type {
  * @example
  * ```ts
  * import http from 'node:http';
- * import { createBibServer } from 'bib/server';
+ * import { createBibServer } from 'bib-browser/server';
  *
  * const httpServer = http.createServer(app);
  * const bib = createBibServer();
@@ -39,34 +49,47 @@ export type {
  */
 export function createBibServer(options: BibServerOptions = {}): BibServer {
   const config = resolveServerConfig(options);
+  const downloadStore = new DownloadStore({ downloadPath: config.downloadPath });
+  let manager!: BibSessionManager;
   const pool = new BrowserPool({
     executablePath: options.executablePath,
     headless: options.headless,
     launchArgs: options.launchArgs,
+    sandbox: options.sandbox,
+    onBrowserDisconnected: () => manager.handleBrowserDisconnect(),
   });
-  const manager = new BibSessionManager(pool, config);
+  manager = new BibSessionManager(pool, config, downloadStore);
 
-  const handleHttpRequest = (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
-    return handleAssetRequest(req, res, {
+  const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const handledAsset = await handleAssetRequest(req, res, {
       assetPath: config.assetPath,
       userAgent: config.userAgent,
       validateUrl: config.validateUrl,
       getSession: (sid) => manager.getAssetSession(sid),
+      allowedOrigins: config.allowedOrigins,
+      authorizeAssetRequest: config.authorizeAssetRequest,
+      assetTimeoutMs: config.assetTimeoutMs,
+      maxAssetBytes: config.maxAssetBytes,
+    });
+    if (handledAsset) return true;
+    return downloadStore.handleRequest(req, res, {
+      allowedOrigins: config.allowedOrigins,
+      authorizeAssetRequest: config.authorizeAssetRequest,
     });
   };
 
-  const handleUpgrade = (req: IncomingMessage, socket: Duplex): boolean => {
-    return manager.handleUpgrade(req, socket);
+  const handleUpgrade = (req: IncomingMessage, socket: Duplex, head?: Buffer): boolean => {
+    return manager.handleUpgrade(req, socket, head);
   };
 
   const attach = (httpServer: HttpServerLike): (() => void) => {
-    const onUpgrade = (req: IncomingMessage, socket: Duplex) => {
-      handleUpgrade(req, socket);
+    const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+      handleUpgrade(req, socket, head);
     };
 
-    // Intercept matching `assetPath` requests ahead of existing framework
-    // listeners (such as Express or Fastify) so the framework does not send a
-    // competing 404 response for proxied browser assets.
+    // Intercept matching `assetPath` and `downloadPath` requests ahead of existing
+    // framework listeners (such as Express or Fastify) so the framework does not send
+    // a competing 404 response for proxied browser assets or downloads.
     const existingRequestListeners =
       typeof httpServer.listeners === 'function' && typeof httpServer.removeAllListeners === 'function'
         ? (httpServer.listeners('request').slice() as Array<(req: IncomingMessage, res: ServerResponse) => void>)
@@ -74,7 +97,7 @@ export function createBibServer(options: BibServerOptions = {}): BibServer {
 
     const onRequest = (req: IncomingMessage, res: ServerResponse) => {
       const pathname = req.url?.split('?')[0];
-      if (pathname === config.assetPath) {
+      if (pathname === config.assetPath || pathname === config.downloadPath) {
         void handleHttpRequest(req, res);
         return;
       }
@@ -117,6 +140,7 @@ export function createBibServer(options: BibServerOptions = {}): BibServer {
   return {
     wsPath: config.wsPath,
     assetPath: config.assetPath,
+    downloadPath: config.downloadPath,
     attach,
     handleHttpRequest,
     handleUpgrade,
