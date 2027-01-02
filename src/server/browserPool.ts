@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import { chromium, type Browser } from 'playwright-core';
 
 const DEFAULT_LAUNCH_ARGS = [
-  '--no-sandbox',
   '--disable-gpu',
   '--disable-dev-shm-usage',
   '--disable-blink-features=AutomationControlled',
@@ -52,6 +51,8 @@ export interface BrowserPoolOptions {
   executablePath?: string;
   headless?: boolean;
   launchArgs?: string[];
+  sandbox?: boolean;
+  onBrowserDisconnected?: () => void;
 }
 
 /**
@@ -84,7 +85,11 @@ export class BrowserPool {
     }
 
     const executablePath = resolveChromiumExecutable(this.options.executablePath);
-    const args = [...DEFAULT_LAUNCH_ARGS, ...(this.options.launchArgs ?? [])];
+    const args = [
+      ...(this.options.sandbox === true ? [] : ['--no-sandbox']),
+      ...DEFAULT_LAUNCH_ARGS,
+      ...(this.options.launchArgs ?? []),
+    ];
 
     this.launching = chromium
       .launch({
@@ -98,6 +103,11 @@ export class BrowserPool {
         instance.on('disconnected', () => {
           if (this.browser === instance) {
             this.browser = null;
+            try {
+              this.options.onBrowserDisconnected?.();
+            } catch {
+              // Listener errors must not disrupt pool teardown
+            }
           }
         });
         return instance;
