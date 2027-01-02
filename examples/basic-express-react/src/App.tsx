@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
-import { BibViewport, type BibViewportHandle } from 'bib/react';
-import type { BibConnectionStatus } from 'bib/protocol';
+import { BibViewport, type BibViewportHandle } from 'bib-browser/react';
+import type { BibConnectionStatus } from 'bib-browser/protocol';
 
 export function App() {
   const viewportRef = useRef<BibViewportHandle>(null);

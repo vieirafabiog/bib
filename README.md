@@ -82,7 +82,7 @@ flowchart LR
 
   subgraph Server["Your Node.js Server (bib/server)"]
     WS["RFC 6455 WebSocket<br/>/__bib_ws__"]
-    AP["Authenticated Asset Proxy<br/>/__bib_asset__"]
+    AP["Token-Gated Asset & Download Proxy<br/>/__bib_asset__ & /__bib_download__"]
     SM["Session Manager<br/>(FIFO Queue + 120s Grace Window)"]
     CR["Isolated Chromium BrowserContext<br/>(MutationObserver + DOM/CSS Serializer)"]
   end
@@ -92,15 +92,15 @@ flowchart LR
   EB -- "JSON actions (WS)" --> WS --> SM --> CR
   CR -- "Real HTTPS + cookies" --> Site
   CR -- "Structured styles[] + bodyHtml" --> SM --> WS --> VP
-  VP -- "Images / fonts / CSS (?sid=...)" --> AP -- "Attaches session cookies" --> Site
+  VP -- "Images / fonts / CSS (?sid=...&tok=...)" --> AP -- "Attaches session cookies" --> Site
 ```
 
 1. A client opens a WebSocket connection to `/__bib_ws__` (optionally passing `?sid=<sessionId>` to resume a dropped session).
-2. `bib/server` creates an isolated `BrowserContext` inside a single shared Chromium process and installs a `MutationObserver` on every loaded page.
-3. On load or DOM mutation, the server serializes the live DOM tree (assigning persistent `data-bib-id` keys), active CSSOM (`document.styleSheets` + `document.adoptedStyleSheets`), open Shadow DOM trees, `<canvas>` snapshots, form values, and nested `<iframe>` documents.
+2. `bib/server` creates an isolated `BrowserContext` inside a single shared Chromium process and installs a `MutationObserver` on every loaded page and open Shadow DOM root.
+3. On load or DOM mutation, the server serializes the live DOM tree (assigning persistent `data-bib-id` keys), active CSSOM (`document.styleSheets` + `document.adoptedStyleSheets`, skipping redundant CSS with `stylesUnchanged`), open Shadow DOM trees, `<canvas>` snapshots, form values, and nested `<iframe>` documents (up to depth 4, zero `<script>` tags injected).
 4. The client reconciles `<head>` stylesheets by key without tearing down unchanged `<style>`/`<link>` nodes, and morphs `<body>` in place using `data-bib-id` keys so focused inputs, images, and scroll positions remain undisturbed.
-5. User interactions (`click`, `dblclick`, `hover`, `input`, `contenteditable`, `change`, `keydown`, `scroll`) are forwarded over WebSocket and executed in strict FIFO order on the server frame.
-6. Static assets (images, fonts, external stylesheets) are fetched directly by the client browser through `/__bib_asset__?sid=<id>&url=...`, which attaches the session's real cookies and `Referer` header without exposing them to the host page.
+5. User interactions (`click`, `dblclick`, `hover`, `input`, IME composition, `contenteditable`, `change`, expanded `keydown`/`keyup`, touch-to-pointer canvas gestures, `scroll`) are forwarded over WebSocket and executed in strict FIFO order on the server frame.
+6. Static assets (images, fonts, external stylesheets) are fetched directly by the client browser through `/__bib_asset__?sid=<id>&tok=<token>&url=...`, which attaches the session's real cookies and `Referer` header without exposing them to the host page. Completed downloads are served through `/__bib_download__?sid=<id>&tok=<token>&id=...`.
 
 ## DOM/CSS Streaming vs. Video Streaming
 
@@ -120,8 +120,8 @@ flowchart LR
 | Entrypoint | Runtime | Exports |
 |---|---|---|
 | `bib-browser` | Browser / Shared | Re-exports `bib-browser/protocol` and `bib-browser/client` (never imports `node:*` or `playwright-core`) |
-| `bib-browser/protocol` | Shared | `BIB_PROTOCOL_VERSION`, `PortableUserContext` helpers (`createEmptyContext`, `isValidPortableContext`, `serializeContext`, `parseContext`, `summarizeContext`), `isServerMessage`, `isClientMessage`, and wire types |
-| `bib-browser/server` | Node.js >= 18.18 | `createBibServer`, `rewriteCssUrls`, RFC 6455 framing utilities (`computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `WS_OPCODE`), and server types |
+| `bib-browser/protocol` | Shared | `BIB_PROTOCOL_VERSION`, `PortableUserContext` helpers (`createEmptyContext`, `isValidPortableContext`, `serializeContext`, `parseContext`, `summarizeContext`), `isServerMessage`, `isClientMessage`, `isSafeBibId`, `isSafeFrameKey`, and wire types (`BibDialogEvent`, `BibFileChooserEvent`, `BibUploadFile`, `BibScrollSyncEvent`, etc.) |
+| `bib-browser/server` | Node.js >= 18.18 | `createBibServer`, `createUrlValidator`, `isPrivateIpAddress`, `rewriteCssUrls`, RFC 6455 framing utilities (`computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `encodeWsCloseFrame`, `validateUpgradeHeaders`, `WS_OPCODE`), and server types |
 | `bib-browser/client` | Browser | `BibClient`, `reconcileHeadStyles`, `morphChildren`, `morphNode`, `hydrateNewSubtree`, `applyForceDarkStyle`, `paintCanvasFrame`, `findCanvasByFrameAndId`, `attachMirrorEventBridge` |
 | `bib-browser/react` | React 18 / 19 | `<BibViewport />`, `useBib`, `BibViewportHandle`, `BibViewportProps`, `UseBibOptions`, `UseBibResult` |
 
@@ -159,7 +159,7 @@ npm install bib-browser
 
 ### 1. Server (Node.js / Express)
 
-`bib.attach(httpServer)` attaches both `/__bib_asset__` and `/__bib_ws__` to any Node `http.Server` (including Express, Fastify, Koa, or raw `node:http`).
+`bib.attach(httpServer)` attaches `/__bib_asset__`, `/__bib_download__`, and `/__bib_ws__` to any Node `http.Server` (including Express, Fastify, Koa, or raw `node:http`).
 
 ```ts
 import http from 'node:http';
@@ -340,7 +340,7 @@ if (ctx) {
 }
 ```
 
-> **Security note**: `PortableUserContext` contains live authentication tokens and `HttpOnly` cookies. Always encrypt serialized contexts at rest (e.g. AES-256-GCM) and scope access strictly per authenticated user.
+> **Security note**: `PortableUserContext` contains live authentication tokens and `HttpOnly` cookies. Always encrypt serialized contexts at rest (e.g. AES-256-GCM), scope access strictly per authenticated user, and set `allowClientContextExport: false` on `createBibServer` when persisting exclusively server-side.
 
 ## New Tabs, Popups & Login Redirects
 
@@ -387,21 +387,21 @@ const bib = createBibServer({
 
 For ordinary web pages (search engines, ERPs, dashboards, portals), `bib` streams **zero video** — only event-driven HTML and CSS patches (`0 B/s` when idle).
 
-When a target site legitimately renders a live remote desktop or video stream inside a large `<canvas>` (such as HTML5 Windows RDP, Apache Guacamole, noVNC, TSplus, or WebGL viewers), `bib` runs an **automatic 4-tier offload cascade** (`streamMode: 'auto'`, configurable per server, per URL, or per viewport):
+When a target site legitimately renders a live remote desktop or video stream inside a large `<canvas>` (such as HTML5 Windows RDP, Apache Guacamole, noVNC, TSplus, or WebGL viewers), `bib` runs an **adaptive 4-tier offload cascade** (`streamMode: 'auto'`, configurable per server, per URL, or per viewport):
 
-| Tier | Mode | Backend Load | When Selected Automatically (`streamMode: 'auto'`) |
+| Tier | Mode | Backend Load | When Selected |
 |---|---|---|---|
 | **0** | `dom` | `0` video / `0 B/s` idle | Every regular HTML/CSS page without an active streaming `<canvas>` |
-| **1** | `native-iframe` | **0% CPU / 0 B/s** (100% client) | Opt-in via `streamMode: 'client'` (or `shouldOffloadStream` returning `'client'`) when the streaming URL allows framing and does not depend on server session state |
-| **2** | `server-webrtc` | Low (direct Chromium WebRTC, **0% Node encoding**) | Default in `streamMode: 'auto'` — preserves 100% of server cookies/`localStorage`/popup capture and streams `canvas.captureStream()` directly to the client |
-| **3** | `server-canvas` | Moderate (WebP/GPU over WebSocket, `0 B/s` idle) | Automatic fallback if corporate firewall blocks UDP/WebRTC, canvas uses `OffscreenCanvas`/tainted source, or `streamMode: 'server-canvas'` is set |
+| **1** | `server-webrtc` | Low (direct Chromium WebRTC, **0% Node encoding**) | Default first step in `streamMode: 'auto'` — preserves 100% of server cookies, `localStorage`, popups, and storage while streaming `canvas.captureStream()` directly to the client |
+| **2** | `server-canvas` | Moderate (WebP/GPU over WebSocket, `0 B/s` idle) | Automatic fallback in `'auto'` if corporate firewall blocks UDP/WebRTC, canvas uses `OffscreenCanvas`/tainted source, or `streamMode: 'server-canvas'` is set |
+| **3** | `native-iframe` | **0% CPU / 0 B/s** (100% client) | Opt-in via `streamMode: 'client'` (or `shouldOffloadStream` returning `'client'`) when the streaming URL allows framing and does not depend on server session state |
 
 Every server-backed tier includes:
-- **`blob:` & WebGL compatibility:** Never intercepts in-memory `blob:` URLs (used by HTML5 RDP/VNC clients to decode tiles), preserves WebGL drawing buffers automatically, and pauses server-side image blocking while an active streaming `<canvas>` is on screen.
-- **Full remote-desktop input on `<canvas>`:** Clicking a `<canvas>` focuses it and forwards `mousedown`, `mouseup`, `mousemove`, right-click, `wheel`, and full keyboard input with modifier keys (`Ctrl`, `Shift`, `Alt`, `Meta`) using normalized coordinates so scaled desktop and mobile screens click the exact target pixel.
+- **`blob:` & WebGL compatibility:** Never intercepts in-memory `blob:` URLs (used by HTML5 RDP/VNC clients to decode tiles), preserves WebGL drawing buffers (`preserveWebGLDrawingBuffer`, default `true`), and pauses server-side image blocking while an active streaming `<canvas>` is on screen.
+- **Full remote-desktop input on `<canvas>`:** Clicking or tapping a `<canvas>` focuses it and forwards `mousedown`, `mouseup`, `mousemove`, touch gestures, right-click, `wheel`, and expanded keyboard input with modifier keys (`Ctrl`, `Shift`, `Alt`, `Meta`) using normalized coordinates so scaled desktop and mobile screens click the exact target pixel.
 
 ```ts
-// Server: automatic client offload with optional STUN/TURN or per-URL override
+// Server: default auto cascade (server-webrtc -> server-canvas) with optional STUN/TURN or per-URL override
 const bib = createBibServer({
   streamMode: 'auto', // 'auto' | 'client' | 'server' | 'server-webrtc' | 'server-canvas' | 'off'
   streamIceServers: [{ urls: 'stun:stun.l.google.com:19302' }], // optional for cloud deployments
@@ -446,9 +446,12 @@ ref.current?.setForceDark(true);
 
 ### Pluggable Dark Reader recipe (client-side, per tab, 0 server cost)
 
+> **Important (`allowMirrorScripts`):** By default, `bib` disables scripts inside the mirror `<iframe>` (`sandbox` omits `allow-scripts` and sets CSP `script-src 'none'`). Injecting `darkreader` via `<script>` inside `getDocument()` requires passing `allowMirrorScripts={true}` on `<BibViewport />` (or `allowMirrorScripts: true` on `new BibClient(...)` and `createBibServer(...)`).
+
 Because the mirrored viewport runs inside an `about:srcdoc` `<iframe>`, inject `darkreader/darkreader.js` into `doc.defaultView` (so it never touches your host React app) and pass a `setFetchMethod` wrapper that resolves relative `/__bib_asset__?...` URLs against `window.location.href`:
 
 ```ts
+// Requires <BibViewport allowMirrorScripts={true} ... /> (and allowMirrorScripts: true on server/client)
 import darkReaderSource from 'darkreader/darkreader.js?raw';
 
 export function enableBibDarkReader(rootDoc: Document, enabled: boolean) {
@@ -500,47 +503,60 @@ To intentionally destroy the remote session immediately (for example, when closi
 
 ## Security and Access Control
 
-`bib/server` does not hardcode an authentication scheme. Instead, it exposes two mandatory production hooks so you enforce your own security policy:
+`bib/server` does not hardcode an authentication scheme. Instead, it provides defense-in-depth hooks and built-in SSRF helpers so you can enforce your own security policy:
 
 ```ts
+import { createBibServer, createUrlValidator } from 'bib-browser/server';
+
 const bib = createBibServer({
   maxSessions: 50,
   idleTimeoutMs: 30 * 60_000,
+  allowedOrigins: ['https://app.company.com'],
+  sandbox: true, // recommended on Linux hosts where user namespaces are available
+  allowClientContextExport: false, // recommended when persisting exclusively server-side
+  allowMirrorScripts: false, // default: mirror iframe omits allow-scripts & sets CSP script-src 'none'
+  validateSubresources: true,
 
-  // 1. Gate every WebSocket connection with your existing auth layer
+  // 1. Gate every WebSocket connection & bind session ownership
   async authorizeUpgrade(req) {
     const user = await verifySessionCookieOrJwt(req);
     if (!user) {
       return { allowed: false, statusCode: 401, reason: 'Authentication required' };
     }
-    return { allowed: true };
+    return { allowed: true, ownerId: user.id };
   },
 
-  // 2. Prevent SSRF against internal cloud metadata or private networks
-  validateUrl(rawUrl) {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    if (parsed.hostname === '169.254.169.254' || parsed.hostname === 'localhost') {
-      return false;
-    }
-    return true;
+  // 2. Optionally gate /__bib_asset__ and /__bib_download__ in addition to per-session assetToken (tok=)
+  async authorizeAssetRequest(req, sessionId) {
+    const user = await verifySessionCookieOrJwt(req);
+    return Boolean(user && userOwnsSession(user.id, sessionId));
   },
+
+  // 3. Built-in SSRF validator (blocks loopback, RFC 1918, link-local, 169.254.169.254, private IPv6)
+  validateUrl: createUrlValidator({
+    allowedProtocols: ['http:', 'https:'],
+    allowPrivateNetworks: false,
+    resolveDns: true,
+  }),
 });
 ```
 
 Additional built-in isolation guarantees:
 
 - Every session runs in its own Playwright `BrowserContext` — cookies, `localStorage`, `sessionStorage`, and HTTP cache are never shared across sessions.
-- The mirrored document inside the client browser has all `<script>`, `<noscript>`, CSP `<meta>`, and inline `on*` event handler attributes stripped, so untrusted third-party scripts never execute inside your host application's origin.
-- `validateUrl` is checked before top-level navigation, subframe/document requests, `window.open` popups, `import_context` URLs, and `/__bib_asset__` requests.
-- `maxWsPayloadBytes` (default 16 MB) prevents oversized WebSocket frames from exhausting server memory.
+- The mirrored document strips all `<script>`, `<noscript>`, CSP `<meta>`, and inline `on*` event handler attributes. With `allowMirrorScripts: false` (default), the mirror `<iframe>` also omits `allow-scripts` from `sandbox` and sets CSP `script-src 'none'`, and nested `srcdoc` iframes inject zero `<script>` tags (event bridges attach directly from the parent window).
+- Every session generates a unique `assetToken` (`tok=`) required on `/__bib_asset__` and `/__bib_download__`, plus optional `authorizeAssetRequest` and `allowedOrigins` enforcement (WebSocket `Origin` check + CORS restriction).
+- `validateUrl` (assisted by `createUrlValidator` / `isPrivateIpAddress`) is checked before top-level navigation, subframe/document requests, `window.open` popups, `import_context` URLs, `/__bib_asset__` requests, **every HTTP redirect hop** in the asset proxy, and subresources when `validateSubresources` is enabled.
+- Chromium `sandbox` defaults to `false` for Docker/CI compatibility; enable `sandbox: true` on Linux hosts where user namespaces are available.
+- `allowClientContextExport` defaults to `true` for `0.1.x` compatibility; set `allowClientContextExport: false` when persisting contexts solely on the backend.
+- `maxWsPayloadBytes` (default 16 MB), `maxUploadBytes`, `maxAssetBytes`, `assetTimeoutMs`, and `maxViewport` bound resource consumption per connection.
 
 ## Low-RAM Server Optimization
 
 By default, `blockServerMedia` is `true`:
 
 - Server Chromium aborts `font` and `media` requests and fulfills `image` requests with a 68-byte 1x1 transparent PNG (so page `img.onload` handlers still run normally).
-- The client browser downloads the real high-resolution images, SVGs, and web fonts directly through `/__bib_asset__?sid=<id>&url=...`.
+- The client browser downloads the real high-resolution images, SVGs, and web fonts directly through `/__bib_asset__?sid=<id>&tok=<token>&url=...`.
 
 If a specific site draws images onto a server-side `<canvas>` using `ctx.drawImage(img, ...)` and needs real image bytes inside Chromium, you can disable media blocking globally (`createBibServer({ blockServerMedia: false })`) or per session (`client.setOptions({ blockServerMedia: false })`).
 
@@ -553,35 +569,55 @@ If a specific site draws images onto a server-side `<canvas>` using `ctx.drawIma
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `wsPath` | `string` | `'/__bib_ws__'` | WebSocket upgrade path |
-| `assetPath` | `string` | `'/__bib_asset__'` | Authenticated asset streaming endpoint |
+| `assetPath` | `string` | `'/__bib_asset__'` | Token-gated asset streaming endpoint (`?sid=...&tok=...`) |
+| `downloadPath` | `string` | `'/__bib_download__'` | Token-gated completed download endpoint (`?sid=...&tok=...&id=...`) |
 | `executablePath` | `string` | auto-detected | Explicit Chrome/Chromium binary path |
 | `launchArgs` | `string[]` | `[]` | Extra CLI arguments appended to Chromium launch flags |
 | `headless` | `boolean` | `true` | Run Chromium in headless mode |
+| `sandbox` | `boolean` | `false` | Enable Chromium OS sandbox (default `false` for Docker/CI compatibility; recommend `true` on Linux hosts where user namespaces are available) |
 | `defaultViewport` | `{ width: number; height: number }` | `{ width: 1280, height: 800 }` | Initial viewport assigned to new sessions |
+| `maxViewport` | `{ width: number; height: number }` | bounded default | Maximum viewport dimensions accepted from client `resize` |
+| `deviceScaleFactor` | `number` | `1` | HiDPI scale factor configured on new Chromium contexts |
 | `locale` | `string` | `'en-US'` | Browser locale |
+| `timezoneId` | `string` | system | Optional IANA timezone ID (e.g. `'America/Sao_Paulo'`) emulated per session |
 | `colorScheme` | `'light' \| 'dark' \| 'no-preference'` | browser default | Initial `prefers-color-scheme` emulated per session |
 | `userAgent` | `string` | Chrome 131 UA | User-Agent used by Chromium and `/__bib_asset__` |
+| `ignoreHTTPSErrors` | `boolean` | `false` | Accept self-signed / internal corporate TLS certificates inside Chromium |
+| `proxy` | `{ server: string; bypass?: string; username?: string; password?: string }` | `undefined` | Playwright proxy configuration for corporate egress |
+| `httpCredentials` | `{ username: string; password: string }` | `undefined` | HTTP Basic/Digest auth credentials for intranet portals |
+| `extraHTTPHeaders` | `Record<string, string>` | `undefined` | Extra HTTP headers sent on requests inside each `BrowserContext` |
 | `blockServerMedia` | `boolean` | `true` | Skip fonts/media and return 1x1 PNG for HTTP images on server Chromium (`blob:`/`data:` always allowed; auto-paused during active `<canvas>` streaming) |
-| `streamMode` | `'auto' \| 'client' \| 'server' \| 'server-webrtc' \| 'server-canvas' \| 'off'` | `'auto'` | 4-tier offload cascade (`native-iframe` -> `server-webrtc` -> `server-canvas`) for pages with active large `<canvas>` streams |
+| `preserveWebGLDrawingBuffer` | `boolean` | `true` | Wrap WebGL `getContext` with `preserveDrawingBuffer: true` for `<canvas>` capture compatibility |
+| `streamMode` | `'auto' \| 'client' \| 'server' \| 'server-webrtc' \| 'server-canvas' \| 'off'` | `'auto'` | `'auto'` tries `server-webrtc` -> `server-canvas` (preserving auth/popups/storage); `'client'` opts into `native-iframe` first |
 | `streamIceServers` | `BibIceServer[]` | `[]` | Optional STUN/TURN ICE servers for `server-webrtc` (empty array works on localhost/LAN) |
 | `shouldOffloadStream` | `(info) => BibStreamModePreference \| void \| Promise<...>` | `undefined` | Optional per-URL hook to override `streamMode` dynamically |
 | `canvasStreamFps` | `number` | `12` | Adaptive target FPS for live `<canvas>` streaming (`0` disables; active only when a large `<canvas>` is on screen) |
 | `canvasQuality` | `number` | `0.75` | WebP/JPEG encoding quality (`0.1`–`1.0`) for streamed `<canvas>` frames |
 | `popupPolicy` | `'same-page' \| 'notify-only' \| 'block'` | `'same-page'` | How new-tab redirects (`target="_blank"`, `window.open`) are handled |
+| `onPopup` | `(info: { sessionId, url, policy }) => BibPopupPolicy \| void \| Promise<...>` | `undefined` | Optional hook to inspect or override `popupPolicy` per new-tab URL |
+| `onDialog` | `(info) => ...` | `undefined` | Optional server hook to handle native JS dialogs (`alert`/`confirm`/`prompt`/`beforeunload`) before forwarding to the client |
 | `disconnectGraceMs` | `number` | `120_000` | Grace window (ms) before destroying a disconnected session |
 | `idleTimeoutMs` | `number` | `1_800_000` | Inactivity timeout (ms) before reaping a session (`0` disables) |
 | `maxSessions` | `number` | `50` | Maximum concurrent live `BrowserContext` sessions |
 | `fallbackPollMs` | `number` | `3_000` | Fallback snapshot check interval (ms) for `<canvas>`/child frames |
 | `maxWsPayloadBytes` | `number` | `16_777_216` | Maximum incoming WebSocket message size in bytes |
+| `maxUploadBytes` | `number` | bounded default | Maximum decoded upload size allowed via `file_chooser_response` |
+| `maxAssetBytes` | `number` | bounded default | Maximum bytes streamed per proxied `/__bib_asset__` response |
+| `assetTimeoutMs` | `number` | bounded default | Timeout (ms) for upstream asset proxy fetches |
+| `allowedOrigins` | `string[]` | `undefined` | Origin allowlist enforced on WebSocket upgrades and CORS headers for asset/download routes |
 | `authorizeUpgrade` | `(req) => UpgradeAuthResult \| Promise<...>` | `undefined` | Optional auth gate executed before accepting WS upgrades |
-| `validateUrl` | `(url, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional URL allow/deny policy (SSRF protection) |
+| `authorizeAssetRequest` | `(req, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional auth gate on `/__bib_asset__` and `/__bib_download__` (layered with per-session `tok=`) |
+| `validateUrl` | `(url, sessionId) => boolean \| Promise<boolean>` | `undefined` | Optional URL allow/deny policy (SSRF protection; re-checked on every redirect hop) |
+| `validateSubresources` | `boolean` | `false` | Extend `validateUrl` enforcement to Chromium subresource requests |
+| `allowClientContextExport` | `boolean` | `true` | Allow client-initiated `export_context` (default `true` for `0.1.x` compat; recommend `false` when persisting exclusively server-side) |
+| `allowMirrorScripts` | `boolean` | `false` | Allow scripts inside the mirror `<iframe>` (required if injecting `darkreader` via `<script>`) |
 | `resolveInitialContext` | `(req, sessionId) => PortableUserContext \| null \| Promise<...>` | `undefined` | Pre-hydrates new sessions with a stored `PortableUserContext` |
-| `onPopup` | `(info: { sessionId, url, policy }) => BibPopupPolicy \| void \| Promise<...>` | `undefined` | Optional hook to inspect or override `popupPolicy` per new-tab URL |
+| `logger` | `BibLogger` | `undefined` | Optional structured logger (`debug`, `info`, `warn`, `error`) |
 | `onSessionEvent` | `(event: BibSessionLifecycleEvent) => void` | `undefined` | Observer for `created`, `resumed`, `disconnected`, `navigated`, `popup`, `stream_mode`, `context_exported`, `context_imported`, `destroyed` |
 
 #### `UpgradeAuthResult` (returned by `authorizeUpgrade`)
 
-Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; statusCode?: number; reason?: string }`. Supplying `sessionId` lets your backend pin or override the client's `?sid=` query parameter.
+Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; ownerId?: string; statusCode?: number; reason?: string }`. Supplying `sessionId` lets your backend pin or override the client's `?sid=` query parameter, and `ownerId` binds the session to an authenticated user to prevent session hijacking on reconnect.
 
 #### `BibSessionLifecycleEvent` (passed to `onSessionEvent`)
 
@@ -595,14 +631,14 @@ Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; status
 | `'stream_mode'` | `{ sessionId, mode, url?, reason? }` |
 | `'context_exported'` | `{ sessionId, cookieCount, originCount }` |
 | `'context_imported'` | `{ sessionId, cookieCount, originCount }` |
-| `'destroyed'` | `{ sessionId, reason: 'client' \| 'grace_expired' \| 'idle' \| 'api' \| 'shutdown' }` |
+| `'destroyed'` | `{ sessionId, reason: 'client' \| 'grace_expired' \| 'idle' \| 'api' \| 'shutdown' \| 'browser_crash' }` |
 
 #### `BibServer` properties & methods
 
-- `server.wsPath` / `server.assetPath` — Resolved WebSocket and asset proxy paths.
-- `server.attach(httpServer)` — Attaches both HTTP asset proxying (ahead of existing Express/Fastify listeners) and WebSocket upgrade handling. Returns a `detach()` function.
+- `server.wsPath` / `server.assetPath` / `server.downloadPath` — Resolved WebSocket, asset proxy, and download paths.
+- `server.attach(httpServer)` — Attaches HTTP asset/download proxying (ahead of existing Express/Fastify listeners) and WebSocket upgrade handling. Returns a `detach()` function.
 - `server.handleHttpRequest(req, res)` — Returns `Promise<boolean>` (`true` if handled).
-- `server.handleUpgrade(req, socket)` — Returns `boolean` (`true` if handled).
+- `server.handleUpgrade(req, socket, head?)` — Returns `boolean` (`true` if handled).
 - `server.exportSessionContext(sessionId)` — Exports a live session's `PortableUserContext` directly on the server.
 - `server.destroySession(sessionId)` — Immediately closes and removes a session.
 - `server.getStats()` — Returns `BibServerStats`: `{ activeSessions, connectedSessions, disconnectedGraceSessions, browserConnected }`.
@@ -610,9 +646,11 @@ Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; status
 
 #### Additional `bib-browser/server` utility exports
 
+- `createUrlValidator(options?: BibUrlValidatorOptions)` / `isPrivateIpAddress(hostnameOrIp)` — Built-in SSRF validation helpers blocking private, loopback, link-local, and metadata IP ranges.
 - `BIB_PROTOCOL_VERSION`
 - `rewriteCssUrls(cssText, baseUrl, assetPrefix, sessionId)` — Rewrites `url(...)` and `@import` references in CSS stylesheets to route through the authenticated asset proxy.
-- `computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `WS_OPCODE` — Zero-dependency RFC 6455 WebSocket framing primitives.
+- `computeAcceptKey`, `createWsFrameDecoder`, `encodeWsFrame`, `encodeWsCloseFrame`, `validateUpgradeHeaders`, `WS_OPCODE` — Zero-dependency RFC 6455 WebSocket framing & upgrade validation primitives.
+- `BibLogger` — Structured logger interface.
 
 ### `bib/client`
 
@@ -631,6 +669,7 @@ Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; status
 | `canvasQuality` | `number` | server default | Override WebP/JPEG encoding quality (`0.1`–`1.0`) for `<canvas>` frames |
 | `colorScheme` | `'light' \| 'dark' \| 'no-preference'` | server default | Emulate `prefers-color-scheme` for this session |
 | `forceDark` | `boolean` | `false` | Apply zero-server-cost client-side smart dark-mode CSS filter on this viewport |
+| `allowMirrorScripts` | `boolean` | `false` | When `false`, mirror iframe omits `allow-scripts` and sets CSP `script-src 'none'`; set `true` only if injecting client-side `<script>` tags (such as `darkreader`) |
 | `autoReconnect` | `boolean` | `true` | Reconnect automatically on unexpected disconnects |
 | `reconnectBaseDelayMs` | `number` | `400` | Initial exponential backoff delay |
 | `reconnectMaxDelayMs` | `number` | `8_000` | Maximum backoff delay |
@@ -653,6 +692,11 @@ Return a `boolean`, or an object `{ allowed: boolean; sessionId?: string; status
   - `setForceDark(enabled: boolean): void` — Instant `0 ms` client-side toggle.
   - `setOptions({ blockServerMedia?, popupPolicy?, streamMode?, colorScheme?, forceDark?, canvasStreamFps?, canvasQuality? }): void`
   - `getDocument(): Document | null` — Returns the live mirrored `<iframe>`'s `Document` for custom CSS or `darkreader` integration.
+- **Dialogs, File Uploads & Clipboard**:
+  - `respondToDialog(dialogId: string, accept: boolean, promptText?: string): void`
+  - `respondToFileChooser(chooserId: string, files: BibUploadFile[], cancelled?: boolean): void`
+  - `uploadFiles(chooserId: string, files: FileList | File[]): Promise<void>`
+  - `writeClipboard(text: string): void`
 - **Context Persistence**:
   - `exportContext(timeoutMs = 10_000): Promise<PortableUserContext | null>`
   - `importContext(context: PortableUserContext, options?: { navigateToLastUrl?: boolean; freshSession?: boolean; timeoutMs?: number }): Promise<boolean>`
@@ -672,7 +716,10 @@ Returns an unsubscribe function `() => void`.
 | `'popup'` | `{ url: string; policy: BibPopupPolicy; adopted: boolean }` | New tab / popup triggered by remote page |
 | `'stream_mode'` | `{ mode: BibActiveStreamMode; url?: string; reason?: string }` | Active tier changed (`dom`, `native-iframe`, `server-webrtc`, `server-canvas`) |
 | `'stats'` | `{ bytes, nodeCount, serializeMs, updates, mediaBlockedCount }` | Per-snapshot performance telemetry |
-| `'download'` | `{ filename: string; url: string }` | Remote page triggered a file download |
+| `'download'` | `{ filename: string; url: string; downloadId?: string; downloadUrl?: string }` | Remote page triggered a file download (served via token-gated `/__bib_download__`) |
+| `'dialog'` | `{ dialogId: string; dialogType: BibDialogType; message: string; defaultValue?: string }` | Remote page opened an `alert`, `confirm`, `prompt`, or `beforeunload` dialog |
+| `'file_chooser'` | `{ chooserId: string; multiple: boolean; accept?: string }` | Remote page opened a file chooser |
+| `'clipboard'` | `{ text: string }` | Text copied on the remote page |
 | `'context'` | `{ action: 'exported' \| 'imported'; cookieCount; originCount; context?; ok? }` | Context export/import completion |
 | `'log'` | `{ level: 'info' \| 'warn' \| 'error'; message: string }` | Diagnostic messages (reconnection, fallbacks, etc.) |
 | `'error'` | `{ code?: string; message: string }` | Server or transport error |
@@ -687,21 +734,21 @@ For advanced custom renderers, `bib-browser/client` also exports: `reconcileHead
 
 Renders a single bare `<div>` (`width: 100%; height: 100%`) with zero UI chrome:
 
-- **Layout & Navigation**: `url` (reactive — changing this prop navigates automatically), `className`, `style`, `id`
-- **All `BibClientOptions` (except `initialUrl`)**: `endpoint`, `initialContext`, `sessionId`, `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `canvasStreamFps`, `canvasQuality`, `autoReconnect`, `reconnectBaseDelayMs`, `reconnectMaxDelayMs`, `heartbeatIntervalMs`, `heartbeatTimeoutMs`, `WebSocket`. Changing `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `canvasStreamFps`, or `canvasQuality` updates the live session dynamically without reconnecting.
-- **Callbacks**: `onStatusChange(status, attempt?)`, `onReady(payload)`, `onUrlChange(url)`, `onTitleChange(title)`, `onLoad(payload)`, `onHistoryChange(canGoBack, canGoForward)`, `onStats(stats)`, `onPopup(popup)`, `onStreamModeChange(event)`, `onDownload(download)`, `onContext(event)`, `onLog(level, message)`, `onError(error)`.
+- **Layout & Navigation**: `url` (reactive — safe for controlled `<BibViewport url={url} onUrlChange={setUrl} />` without triggering duplicate `navigate` calls), `className`, `style`, `id`
+- **All `BibClientOptions` (except `initialUrl`)**: `endpoint`, `initialContext`, `sessionId`, `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `allowMirrorScripts`, `canvasStreamFps`, `canvasQuality`, `autoReconnect`, `reconnectBaseDelayMs`, `reconnectMaxDelayMs`, `heartbeatIntervalMs`, `heartbeatTimeoutMs`, `WebSocket`. Changing `blockServerMedia`, `popupPolicy`, `streamMode`, `colorScheme`, `forceDark`, `canvasStreamFps`, or `canvasQuality` updates the live session dynamically without reconnecting.
+- **Callbacks**: `onStatusChange(status, attempt?)`, `onReady(payload)`, `onUrlChange(url)`, `onTitleChange(title)`, `onLoad(payload)`, `onHistoryChange(canGoBack, canGoForward)`, `onStats(stats)`, `onPopup(popup)`, `onStreamModeChange(event)`, `onDownload(download)`, `onDialog(dialog)`, `onFileChooser(chooser)`, `onClipboard(ev)`, `onContext(event)`, `onLog(level, message)`, `onError(error)`.
 
 #### `BibViewportHandle` (`ref.current`)
 
-Exposes all imperative controls: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setForceDark(enabled)`, `setOptions(opts)`, `getDocument()`, `exportContext(timeoutMs?)`, `importContext(context, options?)`, `connect(sessionId?)`, `disconnect(options?)`, `destroy()`, and `getClient()`.
+Exposes all imperative controls: `navigate(url)`, `back()`, `forward()`, `reload()`, `resize(width, height)`, `setForceDark(enabled)`, `setOptions(opts)`, `getDocument()`, `respondToDialog(dialogId, accept, promptText?)`, `respondToFileChooser(chooserId, files, cancelled?)`, `uploadFiles(chooserId, files)`, `writeClipboard(text)`, `exportContext(timeoutMs?)`, `importContext(context, options?)`, `connect(sessionId?)`, `disconnect(options?)`, `destroy()`, and `getClient()`.
 
 #### `useBib(options?: UseBibOptions): UseBibResult`
 
-Accepts all `BibClientOptions` plus callbacks (`onStatusChange`, `onReady`, `onNavigate`, `onLoad`, `onHistoryChange`, `onStats`, `onPopup`, `onStreamModeChange`, `onDownload`, `onContext`, `onLog`, `onError`) and returns:
+Accepts all `BibClientOptions` plus callbacks (`onStatusChange`, `onReady`, `onNavigate`, `onLoad`, `onHistoryChange`, `onStats`, `onPopup`, `onStreamModeChange`, `onDownload`, `onDialog`, `onFileChooser`, `onClipboard`, `onContext`, `onLog`, `onError`) and returns:
 
 - **Ref**: `containerRef` — attach to any empty container `<div>`.
 - **Reactive state**: `status`, `sessionId`, `url`, `title`, `canGoBack`, `canGoForward`, `activeStreamMode`, `forceDark`, `resumedCount`, `stats`, `error`.
-- **Actions**: `navigate`, `back`, `forward`, `reload`, `resize`, `setForceDark`, `setOptions`, `getDocument`, `exportContext`, `importContext`, `connect`, `disconnect`, `destroy`, `getClient`.
+- **Actions**: `navigate`, `back`, `forward`, `reload`, `resize`, `setForceDark`, `setOptions`, `getDocument`, `respondToDialog`, `respondToFileChooser`, `uploadFiles`, `writeClipboard`, `exportContext`, `importContext`, `connect`, `disconnect`, `destroy`, `getClient`.
 
 ### `bib/protocol`
 
@@ -711,8 +758,9 @@ Accepts all `BibClientOptions` plus callbacks (`onStatusChange`, `onReady`, `onN
 - `serializeContext(context: PortableUserContext): string`
 - `parseContext(raw: string): PortableUserContext`
 - `summarizeContext(context: PortableUserContext): PortableContextSummary` (`{ exportedAt, lastUrl?, cookieCount, localStorageOriginCount, sessionStorageOriginCount }`)
-- `isServerMessage(value: unknown)` / `isClientMessage(value: unknown)`
-- Shared types: `PortableUserContext`, `PortableCookie`, `PortableOriginStorage`, `PortableStorageState`, `BibConnectionStatus`, `BibColorScheme`, `BibPopupPolicy`, `BibPopupEvent`, `BibStreamModePreference`, `BibActiveStreamMode`, `BibStreamModeEvent`, `BibIceServer`, `BibStreamStats`, `BibDownloadEvent`, `BibLogLevel`, `SerializedStyleEntry`, `ClientToServerMessage`, `ServerToClientMessage`.
+- `isServerMessage(value: unknown)` / `isClientMessage(value: unknown)` (strict runtime field guards)
+- `isSafeBibId(value: unknown)` / `isSafeFrameKey(value: unknown)`
+- Shared types: `PortableUserContext`, `PortableCookie`, `PortableOriginStorage`, `PortableStorageState`, `BibConnectionStatus`, `BibColorScheme`, `BibPopupPolicy`, `BibPopupEvent`, `BibStreamModePreference`, `BibActiveStreamMode`, `BibStreamModeEvent`, `BibIceServer`, `BibStreamStats`, `BibDownloadEvent`, `BibDialogType`, `BibDialogEvent`, `BibFileChooserEvent`, `BibUploadFile`, `BibScrollSyncEvent`, `BibLogLevel`, `SerializedStyleEntry`, `ClientToServerMessage`, `ServerToClientMessage`.
 
 ## Supported Web Features and Known Limitations
 
@@ -720,18 +768,20 @@ Accepts all `BibClientOptions` plus callbacks (`onStatusChange`, `onReady`, `onN
 - Full modern HTML5, CSS3, CSS Grid/Flexbox, SVG, web fonts, responsive layouts
 - JavaScript frameworks (React, Angular, Vue, Svelte, Lit, Web Components) running natively on their real domain
 - Bypassing `X-Frame-Options` (`DENY` / `SAMEORIGIN`) and `Content-Security-Policy: frame-ancestors`
-- Nested `<iframe>` documents (up to 3 levels deep), including nested XFO/CSP-blocked iframes with bidirectional interaction
-- Open Shadow DOM (`mode: 'open'`) including `adoptedStyleSheets` and shadow DOM interactions
-- Adaptive live `<canvas>` streaming (WebP frames + GPU fallback for `OffscreenCanvas`/WebGL, full pointer/right-click/wheel/keyboard input for HTML5 RDP/VNC/Windows remote desktops), `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`
-- Click, double-click, hover menus, keyboard navigation (`Enter`, `Escape`, `Tab`, `ArrowUp`, `ArrowDown`), window and inner container scrolling
-- `window.open` / `target="_blank"` / `<form method="POST" target="_blank">` same-page popup adoption (configurable via `popupPolicy` and `onPopup`), self-closing OAuth popup return, download notifications, and native `back()`/`forward()`/`reload()`
+- Nested `<iframe>` documents (up to **4** levels deep), including nested XFO/CSP-blocked iframes with direct parent-attached event bridges (zero `<script>` tags injected in nested `srcdoc`)
+- Open Shadow DOM (`mode: 'open'`) including `adoptedStyleSheets`, live `MutationObserver` tracking, and shadow DOM interactions
+- `stylesUnchanged` snapshot optimization (skips redundant CSS payloads across DOM-only updates) and `scroll_sync` for programmatic remote scrolls
+- Adaptive live `<canvas>` streaming (`server-webrtc` -> `server-canvas` by default; opt-in `native-iframe` via `streamMode: 'client'`), full pointer/touch/right-click/wheel/expanded keyboard input for HTML5 RDP/VNC/Windows remote desktops, `<input>`, `<textarea>`, `<select>`, checkboxes, radios, `contenteditable`, and IME composition
+- Click, double-click, hover menus, expanded keyboard forwarding, window and inner container scrolling
+- Native dialogs (`alert`, `confirm`, `prompt`, `beforeunload`), file uploads (`file_chooser` / `uploadFiles`), authenticated downloads (`downloadUrl` on `/__bib_download__`), and clipboard sync (`clipboard` / `writeClipboard`)
+- `window.open` / `target="_blank"` / `<form method="POST" target="_blank">` same-page popup adoption (configurable via `popupPolicy` and `onPopup`), self-closing OAuth popup return, and native `back()`/`forward()`/`reload()`
 - Full session persistence (`HttpOnly` cookies + `localStorage` + `sessionStorage`)
 
 ### Known Limitations
 - **Closed Shadow DOM (`mode: 'closed'`)**: Not inspectable by standard DOM APIs, so closed shadow roots cannot be serialized from inside the page.
 - **60 FPS WebGL / DRM Video**: Live `<canvas>` streaming targets responsive desktop/VDI work (~10–15 FPS WebP, `0 B/s` idle) rather than 60 FPS gaming streams, and Widevine/FairPlay DRM media is out of scope.
 - **Server-side Chromium footprint**: Each active session holds a Playwright `BrowserContext` (~50–80 MB RAM). Use `maxSessions`, `idleTimeoutMs`, and `disconnectGraceMs` to size capacity for your deployment.
-- **Same-origin host proxying**: When deploying behind a reverse proxy (Nginx, Caddy, Cloudflare, ALB), make sure WebSocket upgrades are enabled on `wsPath` (`/__bib_ws__`) and HTTP requests to `assetPath` (`/__bib_asset__`) are routed to the same server instance (sticky sessions if scaling horizontally across multiple Node instances).
+- **Same-origin host proxying**: When deploying behind a reverse proxy (Nginx, Caddy, Cloudflare, ALB), make sure WebSocket upgrades are enabled on `wsPath` (`/__bib_ws__`) and HTTP requests to `assetPath` (`/__bib_asset__`) and `downloadPath` (`/__bib_download__`) are routed to the same server instance (sticky sessions if scaling horizontally across multiple Node instances).
 
 ## Examples
 

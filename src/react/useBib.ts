@@ -9,13 +9,16 @@ import type {
   BibActiveStreamMode,
   BibColorScheme,
   BibConnectionStatus,
+  BibDialogEvent,
   BibDownloadEvent,
+  BibFileChooserEvent,
   BibLogLevel,
   BibPopupEvent,
   BibPopupPolicy,
   BibStreamModeEvent,
   BibStreamModePreference,
   BibStreamStats,
+  BibUploadFile,
   PortableUserContext,
 } from '../protocol/index.js';
 
@@ -29,6 +32,9 @@ export interface UseBibOptions extends BibClientOptions {
   onPopup?: (popup: BibPopupEvent) => void;
   onStreamModeChange?: (event: BibStreamModeEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
+  onDialog?: (dialog: BibDialogEvent) => void;
+  onFileChooser?: (chooser: BibFileChooserEvent) => void;
+  onClipboard?: (ev: { text: string }) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
   onError?: (error: BibClientEventMap['error']) => void;
@@ -64,6 +70,10 @@ export interface UseBibResult {
     canvasQuality?: number;
   }) => void;
   getDocument: () => Document | null;
+  respondToDialog: (dialogId: string, accept: boolean, promptText?: string) => void;
+  respondToFileChooser: (chooserId: string, files: BibUploadFile[], cancelled?: boolean) => void;
+  uploadFiles: (chooserId: string, files: FileList | File[]) => Promise<void>;
+  writeClipboard: (text: string) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -124,6 +134,7 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     reconnectMaxDelayMs: options.reconnectMaxDelayMs,
     heartbeatIntervalMs: options.heartbeatIntervalMs,
     heartbeatTimeoutMs: options.heartbeatTimeoutMs,
+    allowMirrorScripts: options.allowMirrorScripts,
     WebSocket: options.WebSocket,
   });
 
@@ -178,6 +189,18 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
 
     client.on('download', (dl) => {
       callbacksRef.current.onDownload?.(dl);
+    });
+
+    client.on('dialog', (ev) => {
+      callbacksRef.current.onDialog?.(ev);
+    });
+
+    client.on('file_chooser', (ev) => {
+      callbacksRef.current.onFileChooser?.(ev);
+    });
+
+    client.on('clipboard', (ev) => {
+      callbacksRef.current.onClipboard?.(ev);
     });
 
     client.on('context', (ctxEv) => {
@@ -235,6 +258,25 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     []
   );
   const getDocument = useCallback(() => clientRef.current?.getDocument() ?? null, []);
+  const respondToDialog = useCallback(
+    (dialogId: string, accept: boolean, promptText?: string) =>
+      clientRef.current?.respondToDialog(dialogId, accept, promptText),
+    []
+  );
+  const respondToFileChooser = useCallback(
+    (chooserId: string, files: BibUploadFile[], cancelled?: boolean) =>
+      clientRef.current?.respondToFileChooser(chooserId, files, cancelled),
+    []
+  );
+  const uploadFiles = useCallback(
+    (chooserId: string, files: FileList | File[]) =>
+      clientRef.current?.uploadFiles(chooserId, files) ?? Promise.resolve(),
+    []
+  );
+  const writeClipboard = useCallback(
+    (text: string) => clientRef.current?.writeClipboard(text),
+    []
+  );
   const exportContext = useCallback(
     (timeoutMs?: number) => clientRef.current?.exportContext(timeoutMs) ?? Promise.resolve(null),
     []
@@ -273,6 +315,10 @@ export function useBib(options: UseBibOptions = {}): UseBibResult {
     setForceDark,
     setOptions,
     getDocument,
+    respondToDialog,
+    respondToFileChooser,
+    uploadFiles,
+    writeClipboard,
     exportContext,
     importContext,
     connect,

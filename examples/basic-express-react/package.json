@@ -8,7 +8,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "bib": "file:../..",
+    "bib-browser": "file:../..",
     "express": "^5.0.0",
     "playwright-core": "^1.50.0",
     "react": "^19.0.0",

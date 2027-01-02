@@ -3,13 +3,16 @@ import type { BibClient, BibClientEventMap, BibClientOptions, BibImportContextOp
 import type {
   BibColorScheme,
   BibConnectionStatus,
+  BibDialogEvent,
   BibDownloadEvent,
+  BibFileChooserEvent,
   BibLogLevel,
   BibPopupEvent,
   BibPopupPolicy,
   BibStreamModeEvent,
   BibStreamModePreference,
   BibStreamStats,
+  BibUploadFile,
   PortableUserContext,
 } from '../protocol/index.js';
 import { useBib } from './useBib.js';
@@ -31,6 +34,10 @@ export interface BibViewportHandle {
     canvasQuality?: number;
   }) => void;
   getDocument: () => Document | null;
+  respondToDialog: (dialogId: string, accept: boolean, promptText?: string) => void;
+  respondToFileChooser: (chooserId: string, files: BibUploadFile[], cancelled?: boolean) => void;
+  uploadFiles: (chooserId: string, files: FileList | File[]) => Promise<void>;
+  writeClipboard: (text: string) => void;
   exportContext: (timeoutMs?: number) => Promise<PortableUserContext | null>;
   importContext: (context: PortableUserContext, options?: BibImportContextOptions) => Promise<boolean>;
   connect: (sessionId?: string) => void;
@@ -58,6 +65,9 @@ export interface BibViewportProps extends Omit<BibClientOptions, 'initialUrl'> {
   onPopup?: (popup: BibPopupEvent) => void;
   onStreamModeChange?: (event: BibStreamModeEvent) => void;
   onDownload?: (download: BibDownloadEvent) => void;
+  onDialog?: (dialog: BibDialogEvent) => void;
+  onFileChooser?: (chooser: BibFileChooserEvent) => void;
+  onClipboard?: (ev: { text: string }) => void;
   onContext?: (event: BibClientEventMap['context']) => void;
   onLog?: (level: BibLogLevel, message: string) => void;
   onError?: (error: BibClientEventMap['error']) => void;
@@ -92,6 +102,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     reconnectMaxDelayMs,
     heartbeatIntervalMs,
     heartbeatTimeoutMs,
+    allowMirrorScripts,
     WebSocket: WebSocketCtor,
     onStatusChange,
     onReady,
@@ -103,6 +114,9 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     onPopup,
     onStreamModeChange,
     onDownload,
+    onDialog,
+    onFileChooser,
+    onClipboard,
     onContext,
     onLog,
     onError,
@@ -130,6 +144,7 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     reconnectMaxDelayMs,
     heartbeatIntervalMs,
     heartbeatTimeoutMs,
+    allowMirrorScripts,
     WebSocket: WebSocketCtor,
     onStatusChange,
     onReady,
@@ -155,6 +170,9 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
     onPopup,
     onStreamModeChange,
     onDownload,
+    onDialog,
+    onFileChooser,
+    onClipboard,
     onContext,
     onLog,
     onError,
@@ -164,7 +182,9 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
   useEffect(() => {
     if (url && url !== lastPropUrlRef.current) {
       lastPropUrlRef.current = url;
-      bib.navigate(url);
+      if (url !== lastEmittedUrlRef.current) {
+        bib.navigate(url);
+      }
     }
   }, [url, bib.navigate]);
 
@@ -238,6 +258,10 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       setForceDark: bib.setForceDark,
       setOptions: bib.setOptions,
       getDocument: bib.getDocument,
+      respondToDialog: bib.respondToDialog,
+      respondToFileChooser: bib.respondToFileChooser,
+      uploadFiles: bib.uploadFiles,
+      writeClipboard: bib.writeClipboard,
       exportContext: bib.exportContext,
       importContext: bib.importContext,
       connect: bib.connect,
@@ -254,6 +278,10 @@ export const BibViewport = forwardRef<BibViewportHandle, BibViewportProps>(funct
       bib.setForceDark,
       bib.setOptions,
       bib.getDocument,
+      bib.respondToDialog,
+      bib.respondToFileChooser,
+      bib.uploadFiles,
+      bib.writeClipboard,
       bib.exportContext,
       bib.importContext,
       bib.connect,

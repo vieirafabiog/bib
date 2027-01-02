@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
-import { act, createRef } from 'react';
+import { act, createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import { BIB_PROTOCOL_VERSION, type ServerToClientMessage } from '../../src/protocol/index.js';
+import {
+  BIB_PROTOCOL_VERSION,
+  type BibDialogEvent,
+  type BibFileChooserEvent,
+  type BibUploadFile,
+  type ServerToClientMessage,
+} from '../../src/protocol/index.js';
 import { BibViewport, useBib, type BibViewportHandle } from '../../src/react/index.js';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -260,6 +266,238 @@ describe('bib/react — Headless <BibViewport /> & useBib', () => {
 
     expect(MockWs.instances.length).toBe(1);
     expect(MockWs.instances[0]!.url).toContain('/__bib_ws__');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('prevents duplicate navigate commands in controlled <BibViewport url={url} onUrlChange={setUrl} /> mode', async () => {
+    MockWs.instances = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+
+    const controls: { setUrl?: (next: string) => void } = {};
+    function ControlledHarness() {
+      const [url, setUrl] = useState('https://start.example.com/');
+      controls.setUrl = setUrl;
+      return (
+        <BibViewport
+          endpoint="ws://localhost:3000/__bib_ws__"
+          url={url}
+          onUrlChange={setUrl}
+          heartbeatIntervalMs={0}
+          WebSocket={MockWs as unknown as typeof WebSocket}
+        />
+      );
+    }
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ControlledHarness />);
+    });
+
+    const iframeWin = host.querySelector('iframe')?.contentWindow;
+    if (iframeWin) iframeWin.scrollTo = () => {};
+
+    const ws = MockWs.instances[0]!;
+    await act(async () => {
+      ws.open();
+      ws.receive({
+        type: 'ready',
+        protocolVersion: BIB_PROTOCOL_VERSION,
+        sessionId: 'bib_ctrl_1',
+        resumed: false,
+        canGoBack: false,
+        canGoForward: false,
+        blockServerMedia: true,
+        popupPolicy: 'same-page',
+      });
+    });
+
+    const navMsgs = () => ws.sent.filter((m) => m.type === 'navigate');
+    expect(navMsgs()).toEqual([{ type: 'navigate', url: 'https://start.example.com/' }]);
+
+    // Remote server emits navigating + snapshot; parent feeds the same URL back via prop
+    await act(async () => {
+      ws.receive({
+        type: 'navigating',
+        url: 'https://redirected.example.com/',
+      });
+    });
+    expect(navMsgs()).toEqual([{ type: 'navigate', url: 'https://start.example.com/' }]);
+
+    await act(async () => {
+      ws.receive({
+        type: 'snapshot',
+        isNavigation: true,
+        url: 'https://redirected.example.com/',
+        title: 'Redirected',
+        canGoBack: true,
+        canGoForward: false,
+        htmlClass: '',
+        htmlStyle: '',
+        bodyClass: '',
+        bodyStyle: '',
+        styles: [],
+        bodyHtml: '<main data-bib-id="f0_1">Redirected</main>',
+        frameKey: 'f0',
+        nodeCount: 1,
+        bytes: 40,
+        serializeMs: 2,
+        mediaBlockedCount: 0,
+      });
+    });
+    expect(navMsgs()).toEqual([{ type: 'navigate', url: 'https://start.example.com/' }]);
+
+    // Remote snapshot with a new URL also syncs back without triggering navigate
+    await act(async () => {
+      ws.receive({
+        type: 'snapshot',
+        isNavigation: true,
+        url: 'https://clicked.example.com/',
+        title: 'Clicked',
+        canGoBack: true,
+        canGoForward: false,
+        htmlClass: '',
+        htmlStyle: '',
+        bodyClass: '',
+        bodyStyle: '',
+        styles: [],
+        bodyHtml: '<main data-bib-id="f0_1">Clicked</main>',
+        frameKey: 'f0',
+        nodeCount: 1,
+        bytes: 37,
+        serializeMs: 2,
+        mediaBlockedCount: 0,
+      });
+    });
+    expect(navMsgs()).toEqual([{ type: 'navigate', url: 'https://start.example.com/' }]);
+
+    // Explicit parent change to a different URL MUST navigate
+    await act(async () => {
+      controls.setUrl?.('https://explicit.example.com/');
+    });
+    expect(navMsgs()).toEqual([
+      { type: 'navigate', url: 'https://start.example.com/' },
+      { type: 'navigate', url: 'https://explicit.example.com/' },
+    ]);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('forwards dialog, file chooser, and clipboard events and exposes imperative ref methods', async () => {
+    MockWs.instances = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+
+    const ref = createRef<BibViewportHandle>();
+    const dialogs: BibDialogEvent[] = [];
+    const choosers: BibFileChooserEvent[] = [];
+    const clipboardEvents: Array<{ text: string }> = [];
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <BibViewport
+          ref={ref}
+          endpoint="ws://localhost:3000/__bib_ws__"
+          allowMirrorScripts={false}
+          heartbeatIntervalMs={0}
+          WebSocket={MockWs as unknown as typeof WebSocket}
+          onDialog={(d) => dialogs.push(d)}
+          onFileChooser={(fc) => choosers.push(fc)}
+          onClipboard={(ev) => clipboardEvents.push(ev)}
+        />
+      );
+    });
+
+    const ws = MockWs.instances[0]!;
+    await act(async () => {
+      ws.open();
+      ws.receive({
+        type: 'ready',
+        protocolVersion: BIB_PROTOCOL_VERSION,
+        sessionId: 'bib_io_1',
+        resumed: false,
+        canGoBack: false,
+        canGoForward: false,
+        blockServerMedia: true,
+        popupPolicy: 'same-page',
+      });
+    });
+
+    // Dialog round-trip
+    await act(async () => {
+      ws.receive({
+        type: 'dialog',
+        dialogId: 'dlg_1',
+        dialogType: 'prompt',
+        message: 'Enter name',
+        defaultValue: 'Alice',
+      });
+    });
+    expect(dialogs).toEqual([
+      { dialogId: 'dlg_1', dialogType: 'prompt', message: 'Enter name', defaultValue: 'Alice' },
+    ]);
+
+    await act(async () => {
+      ref.current?.respondToDialog('dlg_1', true, 'Bob');
+    });
+    expect(ws.sent).toContainEqual({
+      type: 'dialog_response',
+      dialogId: 'dlg_1',
+      accept: true,
+      promptText: 'Bob',
+    });
+
+    // File chooser round-trip
+    await act(async () => {
+      ws.receive({
+        type: 'file_chooser',
+        chooserId: 'fc_1',
+        multiple: true,
+        accept: '.pdf,.png',
+      });
+    });
+    expect(choosers).toEqual([
+      { chooserId: 'fc_1', multiple: true, accept: '.pdf,.png' },
+    ]);
+
+    const uploadFiles: BibUploadFile[] = [
+      { name: 'doc.txt', mimeType: 'text/plain', dataBase64: 'aGVsbG8=' },
+    ];
+    await act(async () => {
+      ref.current?.respondToFileChooser('fc_1', uploadFiles, false);
+    });
+    const fcReply = ws.sent.find((m) => m.type === 'file_chooser_response');
+    expect(fcReply).toMatchObject({
+      type: 'file_chooser_response',
+      chooserId: 'fc_1',
+      files: uploadFiles,
+      cancelled: false,
+    });
+
+    // Clipboard round-trip
+    await act(async () => {
+      ws.receive({
+        type: 'clipboard',
+        text: 'copied value',
+      });
+    });
+    expect(clipboardEvents).toEqual([{ text: 'copied value' }]);
+
+    await act(async () => {
+      ref.current?.writeClipboard('hello clipboard');
+    });
+    expect(ws.sent).toContainEqual({
+      type: 'clipboard_write',
+      text: 'hello clipboard',
+    });
 
     await act(async () => {
       root.unmount();

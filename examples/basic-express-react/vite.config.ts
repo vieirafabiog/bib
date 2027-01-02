@@ -12,6 +12,9 @@ export default defineConfig({
       '/__bib_asset__': {
         target: 'http://localhost:3001',
       },
+      '/__bib_download__': {
+        target: 'http://localhost:3001',
+      },
     },
   },
 });
