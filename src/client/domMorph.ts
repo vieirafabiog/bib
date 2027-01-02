@@ -1,4 +1,6 @@
-import type { SerializedStyleEntry } from '../protocol/index.js';
+import { isSafeBibId, type SerializedStyleEntry } from '../protocol/index.js';
+
+const canvasPaintSeq = new WeakMap<HTMLCanvasElement, number>();
 
 /**
  * Incrementally reconciles `<head>` stylesheets by their stable `data-bib-sk` keys.
@@ -94,8 +96,11 @@ function hydrateCanvas(canvasEl: Element): void {
 
   canvasEl.setAttribute('data-bib-canvas-drawn', src);
   const canvas = canvasEl as HTMLCanvasElement;
+  const seq = (canvasPaintSeq.get(canvas) ?? 0) + 1;
+  canvasPaintSeq.set(canvas, seq);
   const img = new Image();
   img.onload = () => {
+    if (canvasPaintSeq.get(canvas) !== seq) return;
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -179,6 +184,7 @@ export function findCanvasByFrameAndId(
   frameKey: string,
   bibId: string
 ): HTMLCanvasElement | null {
+  if (!isSafeBibId(bibId)) return null;
   const targetDoc = findDocumentForFrameKey(rootDoc, frameKey);
   if (!targetDoc) return null;
   return targetDoc.querySelector(`canvas[data-bib-id="${bibId}"]`) as HTMLCanvasElement | null;
@@ -203,8 +209,12 @@ export function paintCanvasFrame(
   el.setAttribute('data-bib-canvas-img', dataUrl);
   el.setAttribute('data-bib-canvas-drawn', dataUrl);
 
+  const seq = (canvasPaintSeq.get(el) ?? 0) + 1;
+  canvasPaintSeq.set(el, seq);
+
   const img = new Image();
   img.onload = () => {
+    if (canvasPaintSeq.get(el) !== seq) return;
     if (width && width > 0 && el.width !== width) el.width = width;
     if (height && height > 0 && el.height !== height) el.height = height;
     const ctx = el.getContext('2d');
@@ -214,6 +224,35 @@ export function paintCanvasFrame(
   };
   img.src = dataUrl;
   return true;
+}
+
+/**
+ * Synchronizes scroll offsets pushed from the server onto either the mirror
+ * document viewport or a specific scrollable element identified by `bibId`.
+ */
+export function syncDocumentScroll(
+  rootDoc: Document,
+  frameKey: string,
+  bibId: string | null | undefined,
+  scrollTop: number,
+  scrollLeft: number
+): void {
+  const targetDoc = findDocumentForFrameKey(rootDoc, frameKey);
+  if (!targetDoc) return;
+  if (bibId) {
+    if (!isSafeBibId(bibId)) return;
+    const el = targetDoc.querySelector(`[data-bib-id="${bibId}"]`);
+    if (el) {
+      el.scrollTop = scrollTop;
+      el.scrollLeft = scrollLeft;
+    }
+    return;
+  }
+  try {
+    targetDoc.defaultView?.scrollTo(scrollLeft, scrollTop);
+  } catch {
+    // Non-browser test environments (e.g. jsdom) do not implement window.scrollTo
+  }
 }
 
 /**
@@ -409,6 +448,12 @@ export function morphChildren(
   }
 }
 
+function isEditableContent(el: Element): boolean {
+  const ce = el.getAttribute('contenteditable');
+  if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  return Boolean((el as HTMLElement).isContentEditable);
+}
+
 /**
  * Incrementally patches an existing DOM node in place to match `incoming`,
  * returning the live node now residing in the document (either `existing` or
@@ -448,10 +493,9 @@ export function morphNode(
 
   const tagLower = oldEl.tagName.toLowerCase();
   const isFocusedEditable =
-    oldEl === activeEl &&
-    (tagLower === 'input' ||
-      tagLower === 'textarea' ||
-      oldEl.getAttribute('contenteditable') === 'true');
+    (oldEl === activeEl &&
+      (tagLower === 'input' || tagLower === 'textarea' || isEditableContent(oldEl))) ||
+    (isEditableContent(oldEl) && activeEl !== null && nodeContainsActive(oldEl, activeEl));
 
   // Nested `<iframe>` updates: morph the child document in-place once booted so
   // nested SPAs/micro-frontends never flash blank or reset scroll on every DOM change.
@@ -469,7 +513,13 @@ export function morphNode(
       }
     }
     for (const attr of Array.from(oldEl.attributes)) {
-      if (attr.name === 'srcdoc' || attr.name === 'data-bib-last-srcdoc') continue;
+      if (
+        attr.name === 'srcdoc' ||
+        attr.name === 'data-bib-last-srcdoc' ||
+        attr.name === 'data-bib-load-bound'
+      ) {
+        continue;
+      }
       if (!newEl.hasAttribute(attr.name)) {
         oldEl.removeAttribute(attr.name);
       }
@@ -539,7 +589,7 @@ export function morphNode(
           else childDoc.body.removeAttribute('style');
         }
 
-        // Remove the serialized nestedBridge <script> before morphing (it is already running in childDoc)
+        // Remove any serialized <script> tags before morphing (nested frames are driven directly by the parent)
         for (const sc of Array.from(parsed.body.querySelectorAll('script'))) {
           sc.remove();
         }
@@ -565,12 +615,17 @@ export function morphNode(
     return oldEl;
   }
 
+  const isFileInput =
+    tagLower === 'input' &&
+    (oldEl.getAttribute('type')?.toLowerCase() === 'file' ||
+      newEl.getAttribute('type')?.toLowerCase() === 'file');
+
   // Patch attributes without touching unchanged ones
   const newAttrs = newEl.attributes;
   for (let i = 0; i < newAttrs.length; i++) {
     const attr = newAttrs[i];
     if (!attr) continue;
-    if (isFocusedEditable && attr.name === 'value') continue;
+    if ((isFocusedEditable || isFileInput) && attr.name === 'value') continue;
     if (oldEl.getAttribute(attr.name) !== attr.value) {
       oldEl.setAttribute(attr.name, attr.value);
     }
@@ -590,6 +645,9 @@ export function morphNode(
 
   if (tagLower === 'input') {
     const inp = oldEl as HTMLInputElement;
+    if (isFileInput || inp.type === 'file') {
+      return oldEl;
+    }
     if (inp.type === 'checkbox' || inp.type === 'radio') {
       const nextChecked = newEl.hasAttribute('checked');
       if (inp.checked !== nextChecked) inp.checked = nextChecked;
@@ -631,9 +689,34 @@ export function morphNode(
   morphChildren(oldEl, newEl, doc, activeEl);
 
   if (tagLower === 'select' && oldEl !== activeEl) {
-    const selVal = newEl.getAttribute('data-bib-selected');
-    if (selVal !== null && (oldEl as HTMLSelectElement).value !== selVal) {
-      (oldEl as HTMLSelectElement).value = selVal;
+    const sel = oldEl as HTMLSelectElement;
+    if (sel.multiple || newEl.hasAttribute('data-bib-multiple')) {
+      const rawSelected = newEl.getAttribute('data-bib-selected');
+      if (rawSelected !== null) {
+        let selectedValues: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(rawSelected);
+          if (Array.isArray(parsed)) {
+            selectedValues = parsed.filter((v): v is string => typeof v === 'string');
+          }
+        } catch {
+          // Ignore malformed data-bib-selected payloads
+        }
+        const selectedSet = new Set<string>(selectedValues);
+        const options = sel.querySelectorAll('option');
+        for (let i = 0; i < options.length; i++) {
+          const opt = options[i]!;
+          const shouldSelect = selectedSet.has(opt.value);
+          if (opt.selected !== shouldSelect) {
+            opt.selected = shouldSelect;
+          }
+        }
+      }
+    } else {
+      const selVal = newEl.getAttribute('data-bib-selected');
+      if (selVal !== null && sel.value !== selVal) {
+        sel.value = selVal;
+      }
     }
   }
 

@@ -17,5 +17,6 @@ export {
   morphNode,
   paintCanvasFrame,
   reconcileHeadStyles,
+  syncDocumentScroll,
 } from './domMorph.js';
 export { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';

@@ -3,13 +3,16 @@ import {
   type BibActiveStreamMode,
   type BibColorScheme,
   type BibConnectionStatus,
+  type BibDialogEvent,
   type BibDownloadEvent,
+  type BibFileChooserEvent,
   type BibLogLevel,
   type BibPopupEvent,
   type BibPopupPolicy,
   type BibStreamModeEvent,
   type BibStreamModePreference,
   type BibStreamStats,
+  type BibUploadFile,
   type ClientToServerMessage,
   type PortableUserContext,
   type ServerToClientMessage,
@@ -17,20 +20,27 @@ import {
 import {
   applyForceDarkStyle,
   findCanvasByFrameAndId,
+  hydrateNewSubtree,
   morphChildren,
   paintCanvasFrame,
   reconcileHeadStyles,
+  syncDocumentScroll,
 } from './domMorph.js';
 import { attachMirrorEventBridge, type MirrorEventBridgeHandle } from './eventBridge.js';
 
-const SHELL_SRCDOC = `<!doctype html>
+function buildShellSrcdoc(allowMirrorScripts: boolean): string {
+  const cspMeta = allowMirrorScripts
+    ? ''
+    : `\n  <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';" />`;
+  return `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />${cspMeta}
 </head>
 <body></body>
 </html>`;
+}
 
 export interface BibClientOptions {
   /**
@@ -75,6 +85,12 @@ export interface BibClientOptions {
    * videos, and `<canvas>`). Defaults to `false`.
    */
   forceDark?: boolean;
+  /**
+   * Allows JavaScript execution inside the mirrored viewport `<iframe>` when
+   * explicitly set to `true`. Defaults to `false` (enforces sandbox without
+   * `allow-scripts` and CSP `script-src 'none'`).
+   */
+  allowMirrorScripts?: boolean;
   /** Automatically reconnect on unexpected WebSocket drops. Defaults to `true`. */
   autoReconnect?: boolean;
   /** Base backoff delay (in ms) before the first reconnect attempt. Defaults to `400`. */
@@ -111,6 +127,9 @@ export interface BibClientEventMap {
   popup: BibPopupEvent;
   stream_mode: BibStreamModeEvent;
   download: BibDownloadEvent;
+  dialog: BibDialogEvent;
+  file_chooser: BibFileChooserEvent;
+  clipboard: { text: string };
   context: {
     action: 'exported' | 'imported';
     cookieCount: number;
@@ -161,8 +180,14 @@ export class BibClient {
     BibClientOptions;
 
   private readonly listeners = new Map<keyof BibClientEventMap, Set<Listener<unknown>>>();
-  private readonly exportResolvers = new Map<string, (ctx: PortableUserContext | null) => void>();
-  private readonly importResolvers = new Map<string, (ok: boolean) => void>();
+  private readonly exportResolvers = new Map<
+    string,
+    { resolve: (ctx: PortableUserContext | null) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private readonly importResolvers = new Map<
+    string,
+    { resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   private container: HTMLElement | null = null;
   private iframe: HTMLIFrameElement | null = null;
@@ -178,9 +203,9 @@ export class BibClient {
   } | null = null;
   private bridge: MirrorEventBridgeHandle | null = null;
   private bridgeDoc: Document | null = null;
+  private nestedBridges = new Map<Document, { frameKey: string; handle: MirrorEventBridgeHandle }>();
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
-  private nestedMessageListener: ((ev: MessageEvent) => void) | null = null;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -302,12 +327,16 @@ export class BibClient {
     this.container = container;
 
     const iframe = container.ownerDocument.createElement('iframe');
-    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+    const allowScripts = Boolean(this.options.allowMirrorScripts);
+    iframe.setAttribute(
+      'sandbox',
+      allowScripts ? 'allow-scripts allow-same-origin allow-forms' : 'allow-same-origin allow-forms'
+    );
     iframe.style.width = '100%';
     iframe.style.height = '100%';
     iframe.style.border = '0';
     iframe.style.display = 'block';
-    iframe.srcdoc = SHELL_SRCDOC;
+    iframe.srcdoc = buildShellSrcdoc(allowScripts);
     iframe.addEventListener('load', () => this.ensureBridgeAttached());
     container.appendChild(iframe);
     this.iframe = iframe;
@@ -324,17 +353,6 @@ export class BibClient {
       });
       this.resizeObserver.observe(iframe);
     }
-
-    // Relay events posted from nested child `<iframe srcdoc>` frames
-    this.nestedMessageListener = (ev: MessageEvent) => {
-      const data = ev.data as { __bib_dom_ev?: boolean; frameKey?: string; payload?: Record<string, unknown> } | null;
-      if (!data || !data.__bib_dom_ev || !data.payload) return;
-      this.send({
-        ...(data.payload as ClientToServerMessage),
-        frameKey: data.frameKey,
-      } as ClientToServerMessage);
-    };
-    window.addEventListener('message', this.nestedMessageListener);
 
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
       this.connect(this._sessionId);
@@ -523,26 +541,90 @@ export class BibClient {
   }
 
   /**
+   * Responds to a native browser dialog (`alert`, `confirm`, `prompt`, `beforeunload`).
+   */
+  respondToDialog(dialogId: string, accept: boolean, promptText?: string): void {
+    this.send({
+      type: 'dialog_response',
+      dialogId,
+      accept,
+      ...(promptText !== undefined ? { promptText } : {}),
+    });
+  }
+
+  /**
+   * Responds to a remote `<input type="file">` chooser event with pre-encoded files.
+   */
+  respondToFileChooser(
+    chooserId: string,
+    files: BibUploadFile[],
+    cancelled?: boolean
+  ): void {
+    this.send({
+      type: 'file_chooser_response',
+      chooserId,
+      files,
+      ...(cancelled !== undefined ? { cancelled } : {}),
+    });
+  }
+
+  /**
+   * Encodes browser `File` objects to base64 and sends them in response to a
+   * remote file chooser event (or cancels the chooser when `files` is empty).
+   */
+  async uploadFiles(chooserId: string, files: FileList | File[]): Promise<void> {
+    const list = Array.from(files);
+    if (list.length === 0) {
+      this.respondToFileChooser(chooserId, [], true);
+      return;
+    }
+
+    const chunkSize = 0x8000;
+    const encoded: BibUploadFile[] = [];
+    for (const file of list) {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const chunks: string[] = [];
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+      }
+      encoded.push({
+        name: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        dataBase64: btoa(chunks.join('')),
+      });
+    }
+    this.respondToFileChooser(chooserId, encoded, false);
+  }
+
+  /**
+   * Writes text to the remote browser session's clipboard.
+   */
+  writeClipboard(text: string): void {
+    this.send({ type: 'clipboard_write', text });
+  }
+
+  /**
    * Exports the live session's full `PortableUserContext` (cookies including
    * `HttpOnly`, `localStorage`, `sessionStorage`, and `lastUrl`).
    */
   exportContext(timeoutMs = 10_000): Promise<PortableUserContext | null> {
     return new Promise((resolve) => {
       const reqId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      this.exportResolvers.set(reqId, resolve);
-
-      if (!this.send({ type: 'export_context', requestId: reqId })) {
-        this.exportResolvers.delete(reqId);
-        resolve(null);
-        return;
-      }
-
-      setTimeout(() => {
-        if (this.exportResolvers.has(reqId)) {
+      const timer = setTimeout(() => {
+        const entry = this.exportResolvers.get(reqId);
+        if (entry) {
           this.exportResolvers.delete(reqId);
-          resolve(null);
+          entry.resolve(null);
         }
       }, timeoutMs);
+      this.exportResolvers.set(reqId, { resolve, timer });
+
+      if (!this.send({ type: 'export_context', requestId: reqId })) {
+        clearTimeout(timer);
+        this.exportResolvers.delete(reqId);
+        resolve(null);
+      }
     });
   }
 
@@ -572,7 +654,14 @@ export class BibClient {
 
     return new Promise((resolve) => {
       const reqId = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      this.importResolvers.set(reqId, resolve);
+      const timer = setTimeout(() => {
+        const entry = this.importResolvers.get(reqId);
+        if (entry) {
+          this.importResolvers.delete(reqId);
+          entry.resolve(false);
+        }
+      }, timeoutMs);
+      this.importResolvers.set(reqId, { resolve, timer });
 
       const sent = this.send({
         type: 'import_context',
@@ -582,17 +671,10 @@ export class BibClient {
       });
 
       if (!sent) {
+        clearTimeout(timer);
         this.importResolvers.delete(reqId);
         resolve(false);
-        return;
       }
-
-      setTimeout(() => {
-        if (this.importResolvers.has(reqId)) {
-          this.importResolvers.delete(reqId);
-          resolve(false);
-        }
-      }, timeoutMs);
     });
   }
 
@@ -623,8 +705,14 @@ export class BibClient {
       this.ws = null;
     }
 
-    for (const resolve of this.exportResolvers.values()) resolve(null);
-    for (const resolve of this.importResolvers.values()) resolve(false);
+    for (const entry of this.exportResolvers.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    for (const entry of this.importResolvers.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(false);
+    }
     this.exportResolvers.clear();
     this.importResolvers.clear();
 
@@ -900,6 +988,58 @@ export class BibClient {
     }
   }
 
+  private syncNestedFrames(rootDoc: Document): void {
+    const seenDocs = new Set<Document>();
+
+    const visit = (doc: Document) => {
+      const iframes = doc.querySelectorAll('iframe[data-bib-frame-key]');
+      for (let i = 0; i < iframes.length; i++) {
+        const ifr = iframes[i] as HTMLIFrameElement | undefined;
+        if (!ifr) continue;
+        const frameKey = ifr.getAttribute('data-bib-frame-key') || '';
+        if (!ifr.hasAttribute('data-bib-load-bound')) {
+          ifr.setAttribute('data-bib-load-bound', '1');
+          ifr.addEventListener('load', () => {
+            if (!this.destroyed && this.iframe?.contentDocument) {
+              this.syncNestedFrames(this.iframe.contentDocument);
+              if (this._forceDark) applyForceDarkStyle(this.iframe.contentDocument, true);
+            }
+          });
+        }
+
+        const childDoc = ifr.contentDocument;
+        const childWin = ifr.contentWindow;
+        if (childDoc && childWin && childDoc.body && frameKey) {
+          seenDocs.add(childDoc);
+          hydrateNewSubtree(childDoc.body, childDoc);
+
+          const existing = this.nestedBridges.get(childDoc);
+          if (!existing || existing.frameKey !== frameKey) {
+            existing?.handle.detach();
+            const handle = attachMirrorEventBridge(
+              childDoc,
+              childWin,
+              (msg) => this.send(msg),
+              frameKey
+            );
+            this.nestedBridges.set(childDoc, { frameKey, handle });
+          }
+
+          visit(childDoc);
+        }
+      }
+    };
+
+    visit(rootDoc);
+
+    for (const [doc, entry] of this.nestedBridges) {
+      if (!seenDocs.has(doc)) {
+        entry.handle.detach();
+        this.nestedBridges.delete(doc);
+      }
+    }
+  }
+
   private unmountDom(): void {
     this.teardownOffloadIframe();
     this.teardownRtcPeer();
@@ -910,10 +1050,10 @@ export class BibClient {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
 
-    if (this.nestedMessageListener) {
-      window.removeEventListener('message', this.nestedMessageListener);
-      this.nestedMessageListener = null;
+    for (const entry of this.nestedBridges.values()) {
+      entry.handle.detach();
     }
+    this.nestedBridges.clear();
 
     this.bridge?.detach();
     this.bridge = null;
@@ -932,7 +1072,9 @@ export class BibClient {
     if (!doc || !win || !doc.head || !doc.body) return;
 
     this.ensureBridgeAttached();
-    reconcileHeadStyles(doc.head, msg.styles);
+    if (!msg.stylesUnchanged) {
+      reconcileHeadStyles(doc.head, msg.styles);
+    }
 
     if (doc.documentElement.className !== msg.htmlClass) {
       doc.documentElement.className = msg.htmlClass;
@@ -955,6 +1097,7 @@ export class BibClient {
     if (this._forceDark) {
       applyForceDarkStyle(doc, true);
     }
+    this.syncNestedFrames(doc);
 
     if (msg.isNavigation) {
       try {
@@ -1032,13 +1175,14 @@ export class BibClient {
           this.pendingImport = null;
           const reqId = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           if (resolve) {
-            this.importResolvers.set(reqId, resolve);
-            setTimeout(() => {
-              if (this.importResolvers.has(reqId)) {
+            const timer = setTimeout(() => {
+              const entry = this.importResolvers.get(reqId);
+              if (entry) {
                 this.importResolvers.delete(reqId);
-                resolve(false);
+                entry.resolve(false);
               }
             }, timeoutMs);
+            this.importResolvers.set(reqId, { resolve, timer });
           }
           ws.send(
             JSON.stringify({
@@ -1134,9 +1278,13 @@ export class BibClient {
           originCount: msg.originCount,
           context: msg.context,
         });
-        if (msg.requestId && this.exportResolvers.has(msg.requestId)) {
-          this.exportResolvers.get(msg.requestId)!(msg.context);
-          this.exportResolvers.delete(msg.requestId);
+        if (msg.requestId) {
+          const entry = this.exportResolvers.get(msg.requestId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.exportResolvers.delete(msg.requestId);
+            entry.resolve(msg.context);
+          }
         }
         return;
       }
@@ -1148,9 +1296,13 @@ export class BibClient {
           originCount: msg.originCount,
           ok: msg.ok,
         });
-        if (msg.requestId && this.importResolvers.has(msg.requestId)) {
-          this.importResolvers.get(msg.requestId)!(msg.ok);
-          this.importResolvers.delete(msg.requestId);
+        if (msg.requestId) {
+          const entry = this.importResolvers.get(msg.requestId);
+          if (entry) {
+            clearTimeout(entry.timer);
+            this.importResolvers.delete(msg.requestId);
+            entry.resolve(msg.ok);
+          }
         }
         return;
       }
@@ -1161,7 +1313,44 @@ export class BibClient {
       }
 
       case 'download': {
-        this.emit('download', { filename: msg.filename, url: msg.url });
+        this.emit('download', {
+          filename: msg.filename,
+          url: msg.url,
+          downloadId: msg.downloadId,
+          downloadUrl: msg.downloadUrl,
+        });
+        return;
+      }
+
+      case 'dialog': {
+        this.emit('dialog', {
+          dialogId: msg.dialogId,
+          dialogType: msg.dialogType,
+          message: msg.message,
+          defaultValue: msg.defaultValue,
+        });
+        return;
+      }
+
+      case 'file_chooser': {
+        this.emit('file_chooser', {
+          chooserId: msg.chooserId,
+          multiple: msg.multiple,
+          accept: msg.accept,
+        });
+        return;
+      }
+
+      case 'scroll_sync': {
+        const doc = this.iframe?.contentDocument;
+        if (doc) {
+          syncDocumentScroll(doc, msg.frameKey, msg.bibId, msg.scrollTop, msg.scrollLeft);
+        }
+        return;
+      }
+
+      case 'clipboard': {
+        this.emit('clipboard', { text: msg.text });
         return;
       }
 

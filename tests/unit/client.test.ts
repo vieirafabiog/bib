@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import {
+  attachMirrorEventBridge,
   BibClient,
+  findCanvasByFrameAndId,
   morphChildren,
+  morphNode,
   paintCanvasFrame,
   reconcileHeadStyles,
+  syncDocumentScroll,
 } from '../../src/client/index.js';
 import {
   BIB_PROTOCOL_VERSION,
@@ -358,6 +362,462 @@ describe('bib/client — Headless BibClient lifecycle, reconnect & context expor
     expect(statuses).toContain('reconnecting');
 
     container.remove();
+    vi.useRealTimers();
+  });
+
+  it('enforces script-less sandbox and CSP by default and allows opt-in via allowMirrorScripts', () => {
+    MockWebSocket.instances = [];
+    const c1 = document.createElement('div');
+    const c2 = document.createElement('div');
+    document.body.appendChild(c1);
+    document.body.appendChild(c2);
+
+    const safeClient = new BibClient({
+      endpoint: 'ws://localhost:3000/__bib_ws__',
+      autoReconnect: false,
+      heartbeatIntervalMs: 0,
+      WebSocket: MockWebSocket as unknown as typeof WebSocket,
+    });
+    safeClient.mount(c1);
+    const safeIframe = c1.firstElementChild as HTMLIFrameElement;
+    expect(safeIframe.getAttribute('sandbox')).toBe('allow-same-origin allow-forms');
+    expect(safeIframe.getAttribute('sandbox')).not.toContain('allow-scripts');
+    expect(safeIframe.srcdoc).toContain("script-src 'none'");
+
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.open();
+    const sentBefore = ws1.sent.length;
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { __bib_dom_ev: true, frameKey: 'f0', payload: { type: 'click', bibId: 'f0_1' } },
+      })
+    );
+    expect(ws1.sent.length).toBe(sentBefore);
+
+    const scriptClient = new BibClient({
+      endpoint: 'ws://localhost:3000/__bib_ws__',
+      allowMirrorScripts: true,
+      autoReconnect: false,
+      heartbeatIntervalMs: 0,
+      WebSocket: MockWebSocket as unknown as typeof WebSocket,
+    });
+    scriptClient.mount(c2);
+    const scriptIframe = c2.firstElementChild as HTMLIFrameElement;
+    expect(scriptIframe.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms');
+    expect(scriptIframe.srcdoc).not.toContain('Content-Security-Policy');
+
+    safeClient.destroy();
+    scriptClient.destroy();
+    c1.remove();
+    c2.remove();
+  });
+
+  it('handles stylesUnchanged, dialog, file_chooser, scroll_sync, clipboard, downloadUrl, and clears timers on destroy', async () => {
+    vi.useFakeTimers();
+    MockWebSocket.instances = [];
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+
+    const client = new BibClient({
+      endpoint: 'ws://localhost:3000/__bib_ws__',
+      autoReconnect: false,
+      heartbeatIntervalMs: 0,
+      WebSocket: MockWebSocket as unknown as typeof WebSocket,
+    });
+
+    const dialogs: Array<{ dialogId: string; dialogType: string; message: string; defaultValue?: string }> = [];
+    const choosers: Array<{ chooserId: string; multiple: boolean; accept?: string }> = [];
+    const clipboards: string[] = [];
+    const downloads: Array<{ filename: string; url: string; downloadId?: string; downloadUrl?: string }> = [];
+
+    client.on('dialog', (d) => dialogs.push(d));
+    client.on('file_chooser', (fc) => choosers.push(fc));
+    client.on('clipboard', (cb) => clipboards.push(cb.text));
+    client.on('download', (dl) => downloads.push(dl));
+
+    client.mount(container);
+    const ws = MockWebSocket.instances[0]!;
+    ws.open();
+    ws.receive({
+      type: 'ready',
+      protocolVersion: BIB_PROTOCOL_VERSION,
+      sessionId: 'bib_feat_1',
+      resumed: false,
+      canGoBack: false,
+      canGoForward: false,
+      blockServerMedia: true,
+      popupPolicy: 'same-page',
+    });
+
+    // stylesUnchanged keeps existing <style> nodes untouched
+    ws.receive({
+      type: 'snapshot',
+      isNavigation: true,
+      url: 'https://example.com/',
+      title: 'T1',
+      canGoBack: false,
+      canGoForward: false,
+      htmlClass: '',
+      htmlStyle: '',
+      bodyClass: '',
+      bodyStyle: '',
+      styles: [{ key: 's1', kind: 'style', content: 'body{color:red}' }],
+      bodyHtml: '<div data-bib-id="f0_box">Scroll me</div>',
+      frameKey: 'f0',
+      nodeCount: 1,
+      bytes: 10,
+      serializeMs: 1,
+      mediaBlockedCount: 0,
+    });
+    const styleRef = client.getDocument()?.head.querySelector('style[data-bib-sk="s1"]');
+    expect(styleRef).not.toBeNull();
+
+    ws.receive({
+      type: 'snapshot',
+      isNavigation: false,
+      url: 'https://example.com/',
+      title: 'T1',
+      canGoBack: false,
+      canGoForward: false,
+      htmlClass: '',
+      htmlStyle: '',
+      bodyClass: '',
+      bodyStyle: '',
+      styles: [],
+      stylesUnchanged: true,
+      bodyHtml: '<div data-bib-id="f0_box">Scroll me 2</div>',
+      frameKey: 'f0',
+      nodeCount: 1,
+      bytes: 12,
+      serializeMs: 1,
+      mediaBlockedCount: 0,
+    });
+    expect(client.getDocument()?.head.querySelector('style[data-bib-sk="s1"]')).toBe(styleRef);
+
+    // dialog + respondToDialog
+    ws.receive({
+      type: 'dialog',
+      dialogId: 'dlg_1',
+      dialogType: 'prompt',
+      message: 'Your name?',
+      defaultValue: 'Alice',
+    });
+    expect(dialogs).toEqual([
+      { dialogId: 'dlg_1', dialogType: 'prompt', message: 'Your name?', defaultValue: 'Alice' },
+    ]);
+    client.respondToDialog('dlg_1', true, 'Bob');
+    expect(ws.sent).toContainEqual({
+      type: 'dialog_response',
+      dialogId: 'dlg_1',
+      accept: true,
+      promptText: 'Bob',
+    });
+
+    // file_chooser + respondToFileChooser
+    ws.receive({
+      type: 'file_chooser',
+      chooserId: 'fc_1',
+      multiple: true,
+      accept: '.png,.jpg',
+    });
+    expect(choosers).toEqual([{ chooserId: 'fc_1', multiple: true, accept: '.png,.jpg' }]);
+    client.respondToFileChooser(
+      'fc_1',
+      [{ name: 'a.txt', mimeType: 'text/plain', dataBase64: 'aGk=' }],
+      false
+    );
+    expect(ws.sent).toContainEqual({
+      type: 'file_chooser_response',
+      chooserId: 'fc_1',
+      files: [{ name: 'a.txt', mimeType: 'text/plain', dataBase64: 'aGk=' }],
+      cancelled: false,
+    });
+
+    // scroll_sync updates target scrollable element
+    const box = client.getDocument()?.querySelector('[data-bib-id="f0_box"]') as HTMLElement;
+    ws.receive({
+      type: 'scroll_sync',
+      frameKey: 'f0',
+      bibId: 'f0_box',
+      scrollTop: 120,
+      scrollLeft: 45,
+    });
+    expect(box.scrollTop).toBe(120);
+    expect(box.scrollLeft).toBe(45);
+
+    // clipboard + writeClipboard
+    ws.receive({ type: 'clipboard', text: 'copied text' });
+    expect(clipboards).toEqual(['copied text']);
+    client.writeClipboard('paste me');
+    expect(ws.sent).toContainEqual({ type: 'clipboard_write', text: 'paste me' });
+
+    // downloadUrl forwarded
+    ws.receive({
+      type: 'download',
+      filename: 'report.pdf',
+      url: 'https://example.com/report.pdf',
+      downloadId: 'dl_99',
+      downloadUrl: '/__bib_download__?id=dl_99',
+    });
+    expect(downloads).toEqual([
+      {
+        filename: 'report.pdf',
+        url: 'https://example.com/report.pdf',
+        downloadId: 'dl_99',
+        downloadUrl: '/__bib_download__?id=dl_99',
+      },
+    ]);
+
+    // destroy() clears pending export/import timers cleanly and resolves promises
+    const expPromise = client.exportContext(60_000);
+    const impPromise = client.importContext(createEmptyContext('https://example.com/'), {
+      timeoutMs: 60_000,
+    });
+    expect(vi.getTimerCount()).toBe(2);
+    client.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await expPromise).toBeNull();
+    expect(await impPromise).toBe(false);
+
+    container.remove();
+    vi.useRealTimers();
+  });
+});
+
+describe('bib/client — domMorph hardening & canvas race prevention', () => {
+  it('paintCanvasFrame ignores stale out-of-order image decode when a newer frame arrives', () => {
+    const doc = createHtmlDoc('<canvas data-bib-id="f0_cv" width="100" height="100"></canvas>');
+    const cv = doc.querySelector('canvas') as HTMLCanvasElement;
+    const drawn: string[] = [];
+    vi.spyOn(cv, 'getContext').mockReturnValue({
+      drawImage: (img: unknown) => {
+        drawn.push((img as { src: string }).src);
+      },
+    } as unknown as CanvasRenderingContext2D);
+
+    const OriginalImage = globalThis.Image;
+    const created: Array<{ src: string; onload: (() => void) | null }> = [];
+    class FakeImage {
+      src = '';
+      onload: (() => void) | null = null;
+      constructor() {
+        created.push(this);
+      }
+    }
+    globalThis.Image = FakeImage as unknown as typeof Image;
+    try {
+      expect(paintCanvasFrame(doc, 'f0', 'f0_cv', 'data:image/webp;base64,OLD', 100, 100)).toBe(true);
+      expect(paintCanvasFrame(doc, 'f0', 'f0_cv', 'data:image/webp;base64,NEW', 200, 150)).toBe(true);
+
+      // Newer frame finishes decoding first, stale frame finishes second
+      created[1]!.onload?.();
+      created[0]!.onload?.();
+
+      expect(drawn).toEqual(['data:image/webp;base64,NEW']);
+      expect(cv.width).toBe(200);
+      expect(cv.height).toBe(150);
+    } finally {
+      globalThis.Image = OriginalImage;
+    }
+  });
+
+  it('rejects unsafe bibId selectors in findCanvasByFrameAndId and syncDocumentScroll', () => {
+    const doc = createHtmlDoc('<canvas data-bib-id="f0_1"></canvas><div data-bib-id="f0_box"></div>');
+    expect(findCanvasByFrameAndId(doc, 'f0', 'f0_1"] , *')).toBeNull();
+    expect(findCanvasByFrameAndId(doc, 'f0', 'f0_1')).not.toBeNull();
+
+    const box = doc.querySelector('[data-bib-id="f0_box"]') as HTMLElement;
+    syncDocumentScroll(doc, 'f0', 'f0_box"] , *', 50, 20);
+    expect(box.scrollTop).toBe(0);
+    expect(box.scrollLeft).toBe(0);
+  });
+
+  it('protects contenteditable="", contenteditable="plaintext-only", and focused child elements', () => {
+    const doc = createHtmlDoc(
+      '<div id="ce1" data-bib-id="f0_1" contenteditable="">user text 1</div>' +
+        '<div id="ce2" data-bib-id="f0_2" contenteditable="plaintext-only">user text 2</div>' +
+        '<div id="ce3" data-bib-id="f0_3" contenteditable="true"><span id="child">typing here</span></div>'
+    );
+    const ce1 = doc.getElementById('ce1')!;
+    const ce2 = doc.getElementById('ce2')!;
+    const child = doc.getElementById('child')!;
+    const ce3 = doc.getElementById('ce3')!;
+
+    const incoming1 = doc.createElement('div');
+    incoming1.setAttribute('id', 'ce1');
+    incoming1.setAttribute('data-bib-id', 'f0_1');
+    incoming1.setAttribute('contenteditable', '');
+    incoming1.textContent = 'stale server 1';
+    morphNode(ce1, incoming1, doc, ce1);
+    expect(ce1.textContent).toBe('user text 1');
+
+    const incoming2 = doc.createElement('div');
+    incoming2.setAttribute('id', 'ce2');
+    incoming2.setAttribute('data-bib-id', 'f0_2');
+    incoming2.setAttribute('contenteditable', 'plaintext-only');
+    incoming2.textContent = 'stale server 2';
+    morphNode(ce2, incoming2, doc, ce2);
+    expect(ce2.textContent).toBe('user text 2');
+
+    const incoming3 = doc.createElement('div');
+    incoming3.setAttribute('id', 'ce3');
+    incoming3.setAttribute('data-bib-id', 'f0_3');
+    incoming3.setAttribute('contenteditable', 'true');
+    incoming3.innerHTML = '<span>stale server 3</span>';
+    morphNode(ce3, incoming3, doc, child);
+    expect(ce3.textContent).toBe('typing here');
+  });
+
+  it('syncs <select multiple> options inside <optgroup> and skips value writes on file inputs', () => {
+    const doc = createHtmlDoc(
+      '<select id="ms" data-bib-id="f0_s" multiple>' +
+        '<optgroup label="Group 1">' +
+        '<option value="a" selected>A</option>' +
+        '<option value="b">B</option>' +
+        '</optgroup>' +
+        '<optgroup label="Group 2">' +
+        '<option value="c">C</option>' +
+        '</optgroup>' +
+        '</select>' +
+        '<input id="fi" data-bib-id="f0_f" type="file" />'
+    );
+
+    const tpl = doc.createElement('template');
+    tpl.innerHTML =
+      '<select id="ms" data-bib-id="f0_s" multiple data-bib-selected=\'["b","c"]\'>' +
+      '<optgroup label="Group 1">' +
+      '<option value="a">A</option>' +
+      '<option value="b">B</option>' +
+      '</optgroup>' +
+      '<optgroup label="Group 2">' +
+      '<option value="c">C</option>' +
+      '</optgroup>' +
+      '</select>' +
+      '<input id="fi" data-bib-id="f0_f" type="file" value="C:\\fakepath\\secret.txt" />';
+
+    expect(() => morphChildren(doc.body, tpl.content, doc, null)).not.toThrow();
+
+    const sel = doc.getElementById('ms') as HTMLSelectElement;
+    expect(Array.from(sel.selectedOptions).map((o) => o.value)).toEqual(['b', 'c']);
+    const fi = doc.getElementById('fi') as HTMLInputElement;
+    expect(fi.value).toBe('');
+  });
+});
+
+describe('bib/client — attachMirrorEventBridge hardening & features', () => {
+  it('handles IME composition, separate scroll timers, re-hover on mouseout, file clicks, select multiple, keyboard rules, and custom frameKey', () => {
+    vi.useFakeTimers();
+    const doc = createHtmlDoc(
+      '<input id="inp" data-bib-id="f1_inp" type="text" value="" />' +
+        '<textarea id="ta" data-bib-id="f1_ta"></textarea>' +
+        '<input id="fi" data-bib-id="f1_fi" type="file" />' +
+        '<div id="hov" data-bib-id="f1_hov">Hover</div>' +
+        '<div id="sc1" data-bib-id="f1_sc1"></div>' +
+        '<select id="ms" data-bib-id="f1_ms" multiple>' +
+        '<optgroup label="G"><option value="x" selected>X</option><option value="y" selected>Y</option><option value="z">Z</option></optgroup>' +
+        '</select>'
+    );
+
+    const fakeWin = {
+      scrollX: 10,
+      scrollY: 25,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as Window;
+
+    const sent: Array<Record<string, unknown>> = [];
+    const handle = attachMirrorEventBridge(
+      doc,
+      fakeWin,
+      (msg) => sent.push(msg as unknown as Record<string, unknown>),
+      'f1'
+    );
+
+    // IME composition delays input until compositionend
+    const inp = doc.getElementById('inp') as HTMLInputElement;
+    inp.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    inp.value = 'ni';
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    vi.advanceTimersByTime(100);
+    expect(sent.filter((m) => m.type === 'input')).toHaveLength(0);
+
+    inp.value = '你';
+    inp.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    vi.advanceTimersByTime(50);
+    expect(sent).toContainEqual({ type: 'input', bibId: 'f1_inp', frameKey: 'f1', value: '你' });
+
+    // Separate scroll timers (window + element) do not cancel each other
+    const sc1 = doc.getElementById('sc1')!;
+    sc1.scrollTop = 80;
+    sc1.scrollLeft = 5;
+    const winScrollListener = (fakeWin.addEventListener as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c) => c[0] === 'scroll'
+    )?.[1] as (() => void) | undefined;
+    expect(winScrollListener).toBeTruthy();
+    winScrollListener?.();
+    sc1.dispatchEvent(new Event('scroll', { bubbles: false }));
+    vi.advanceTimersByTime(150);
+    expect(sent).toContainEqual({ type: 'scroll', bibId: null, frameKey: 'f1', scrollTop: 25, scrollLeft: 10 });
+    expect(sent).toContainEqual({ type: 'scroll', bibId: 'f1_sc1', frameKey: 'f1', scrollTop: 80, scrollLeft: 5 });
+
+    // mouseout allows re-hovering the same element
+    const hov = doc.getElementById('hov')!;
+    hov.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 1, clientY: 2 }));
+    vi.advanceTimersByTime(150);
+    hov.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: doc.body }));
+    hov.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 3, clientY: 4 }));
+    vi.advanceTimersByTime(150);
+    expect(sent.filter((m) => m.type === 'hover' && m.bibId === 'f1_hov')).toHaveLength(2);
+
+    // input[type="file"] calls preventDefault() and forwards click with custom frameKey
+    const fi = doc.getElementById('fi')!;
+    const fileClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    fi.dispatchEvent(fileClick);
+    expect(fileClick.defaultPrevented).toBe(true);
+    expect(sent).toContainEqual({ type: 'click', bibId: 'f1_fi', frameKey: 'f1', x: 0, y: 0 });
+
+    // <select multiple> forwards selected values[]
+    const ms = doc.getElementById('ms')!;
+    ms.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: 'change', bibId: 'f1_ms', frameKey: 'f1', values: ['x', 'y'] })
+    );
+
+    // Expanded keyboard forwarding, modifier rules, native Ctrl+c in input, Enter in textarea
+    const bsEvent = new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', bubbles: true, cancelable: true });
+    inp.dispatchEvent(bsEvent);
+    expect(bsEvent.defaultPrevented).toBe(false);
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: 'keydown', bibId: 'f1_inp', frameKey: 'f1', key: 'Backspace', ctrlKey: false })
+    );
+
+    const copyEvent = new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true, bubbles: true, cancelable: true });
+    inp.dispatchEvent(copyEvent);
+    expect(copyEvent.defaultPrevented).toBe(false);
+    expect(sent.some((m) => m.type === 'keydown' && m.key === 'c' && m.ctrlKey === true)).toBe(false);
+
+    const shortcutEvent = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true });
+    inp.dispatchEvent(shortcutEvent);
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: 'keydown', bibId: 'f1_inp', frameKey: 'f1', key: 'k', ctrlKey: true })
+    );
+
+    const pureMod = new KeyboardEvent('keydown', { key: 'Control', code: 'ControlLeft', ctrlKey: true, bubbles: true });
+    inp.dispatchEvent(pureMod);
+    expect(sent.some((m) => m.type === 'keydown' && m.key === 'Control')).toBe(false);
+
+    const ta = doc.getElementById('ta')!;
+    const taEnter = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true });
+    ta.dispatchEvent(taEnter);
+    expect(taEnter.defaultPrevented).toBe(false);
+
+    const inpEnter = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true });
+    inp.dispatchEvent(inpEnter);
+    expect(inpEnter.defaultPrevented).toBe(true);
+
+    handle.detach();
+    expect(fakeWin.removeEventListener).toHaveBeenCalledWith('scroll', winScrollListener);
     vi.useRealTimers();
   });
 });
