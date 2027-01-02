@@ -377,6 +377,105 @@ const STORAGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const DIALOGS_HTML = `<!doctype html>
+<html>
+<head><title>Native Dialogs Target</title></head>
+<body>
+  <h1 id="dlg-title">Dialogs Lab</h1>
+  <button id="alert-btn">Alert</button>
+  <button id="confirm-btn">Confirm</button>
+  <button id="prompt-btn">Prompt</button>
+  <div id="dlg-out">idle</div>
+  <script>
+    const out = document.getElementById('dlg-out');
+    document.getElementById('alert-btn').addEventListener('click', () => {
+      alert('Hello from alert');
+      out.textContent = 'alert_closed';
+    });
+    document.getElementById('confirm-btn').addEventListener('click', () => {
+      const result = confirm('Proceed?');
+      out.textContent = 'confirm=' + result;
+    });
+    document.getElementById('prompt-btn').addEventListener('click', () => {
+      const val = prompt('Name?', 'default');
+      out.textContent = 'prompt=' + val;
+    });
+  </script>
+</body>
+</html>`;
+
+const FILES_HTML = `<!doctype html>
+<html>
+<head><title>File Upload & Download Target</title></head>
+<body>
+  <h1 id="files-title">Files Lab</h1>
+  <input id="upload-in" type="file" />
+  <div id="upload-out">empty</div>
+  <a id="download-link" href="/target/protected-file" download="report.txt">Download</a>
+  <script>
+    document.getElementById('upload-in').addEventListener('change', async (e) => {
+      const file = e.target && e.target.files && e.target.files[0];
+      if (!file) {
+        document.getElementById('upload-out').textContent = 'none';
+        return;
+      }
+      const text = await file.text();
+      document.getElementById('upload-out').textContent =
+        'uploaded=' + file.name + '|' + file.type + '|' + text;
+    });
+  </script>
+</body>
+</html>`;
+
+const HARDENING_HTML = `<!doctype html>
+<html>
+<head>
+  <title>Hardening Target</title>
+  <meta http-equiv="refresh" content="3600;url=/target/blocked" />
+</head>
+<body>
+  <h1 id="hardening-title">Hardening Page</h1>
+  <img id="xss-img" src="x" onerror="window.__xss=1;parent.__xss=1" />
+  <svg><script>window.__xss=2;parent.__xss=2</script></svg>
+  <a id="bad-link" href="javascript:window.__xss=3">Bad</a>
+  <object data="data:text/html,<script>parent.__xss=4</script>"></object>
+
+  <iframe id="nested-cv-frame" src="/target/nested-canvas-no-shadow" style="width:260px;height:140px;"></iframe>
+
+  <div id="sd-host"></div>
+  <button id="sd-trigger">Trigger Shadow Update</button>
+
+  <script>
+    const sdHost = document.getElementById('sd-host');
+    const sr = sdHost.attachShadow({ mode: 'open' });
+    sr.innerHTML = '<div id="sd-live">initial</div>';
+    document.getElementById('sd-trigger').addEventListener('click', () => {
+      setTimeout(() => {
+        sr.getElementById('sd-live').textContent = 'shadow_updated';
+      }, 200);
+    });
+  </script>
+</body>
+</html>`;
+
+const NESTED_CANVAS_NO_SHADOW_HTML = `<!doctype html>
+<html>
+<head><title>Nested Canvas No Shadow</title></head>
+<body style="margin:0;padding:8px;">
+  <canvas id="nested-cv" width="160" height="60"></canvas>
+  <div id="nested-cv-out">idle</div>
+  <script>
+    const cv = document.getElementById('nested-cv');
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(0, 0, 160, 60);
+    cv.addEventListener('click', () => {
+      document.getElementById('nested-cv-out').textContent = 'clicked';
+    });
+  </script>
+</body>
+</html>`;
+
 const results = [];
 function record(name, passed, details) {
   results.push({ name, passed, details });
@@ -541,6 +640,51 @@ async function run() {
       const match = /bib_http_only=([^;]+)/.exec(cookieHeader);
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ httpOnly: match ? match[1] : '' }));
+      return;
+    }
+    if (pathname === '/target/dialogs') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.end(DIALOGS_HTML);
+      return;
+    }
+    if (pathname === '/target/files') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Set-Cookie', 'bib_http_only=secret_42; HttpOnly; Path=/; SameSite=Lax');
+      res.end(FILES_HTML);
+      return;
+    }
+    if (pathname === '/target/protected-file') {
+      const cookieHeader = req.headers.cookie || '';
+      if (!/bib_http_only=secret_42(?:;|$)/.test(cookieHeader)) {
+        res.statusCode = 401;
+        res.end('Unauthorized');
+        return;
+      }
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="report.txt"');
+      res.end('AUTH_DOWNLOAD_OK');
+      return;
+    }
+    if (pathname === '/target/hardening') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(HARDENING_HTML);
+      return;
+    }
+    if (pathname === '/target/nested-canvas-no-shadow') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+      res.end(NESTED_CANVAS_NO_SHADOW_HTML);
+      return;
+    }
+    if (pathname === '/target/asset-redirect-blocked') {
+      res.statusCode = 302;
+      res.setHeader('Location', '/target/blocked');
+      res.end();
       return;
     }
 
@@ -1256,6 +1400,366 @@ async function run() {
         'Scenario 10: Per-Page Dark Mode (colorScheme + client forceDark + getDocument)',
         passed,
         `nativeDark=${nativeDarkOk.ok}, forceDarkOn=${forceDarkOn.ok}, forceDarkOff=${forceDarkOff}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 12: Native Dialogs (alert, confirm, prompt)
+    // =========================================================================
+    {
+      await page.evaluate((u) => {
+        window.__dialogs = [];
+        window.__dialogQueue = [
+          { accept: true },
+          { accept: true },
+          { accept: false },
+          { accept: true, promptText: 'Bob' },
+        ];
+        if (!window.__dialogListenerInstalled) {
+          window.__dialogListenerInstalled = true;
+          window.__bib.on('dialog', (ev) => {
+            window.__dialogs.push(ev);
+            const next = window.__dialogQueue.shift() || { accept: false };
+            window.__bib.respondToDialog(ev.dialogId, next.accept, next.promptText);
+          });
+        }
+        window.__bib.navigate(u);
+      }, `${origin}/target/dialogs`);
+
+      const dlgLoaded = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('dlg-title')?.textContent === 'Dialogs Lab' }),
+        null,
+        10_000
+      );
+      const frame = await getMirrorFrame(page, '#vp1');
+
+      await frame.locator('#alert-btn').click();
+      const alertOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('dlg-out')?.textContent === 'alert_closed' }),
+        null,
+        8000
+      );
+
+      await frame.locator('#confirm-btn').click();
+      const confirmTrueOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('dlg-out')?.textContent === 'confirm=true' }),
+        null,
+        8000
+      );
+
+      await frame.locator('#confirm-btn').click();
+      const confirmFalseOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('dlg-out')?.textContent === 'confirm=false' }),
+        null,
+        8000
+      );
+
+      await frame.locator('#prompt-btn').click();
+      const promptOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('dlg-out')?.textContent === 'prompt=Bob' }),
+        null,
+        8000
+      );
+
+      const dialogs = await page.evaluate(() => window.__dialogs);
+      const eventsOk =
+        dialogs.length === 4 &&
+        dialogs[0].dialogType === 'alert' &&
+        dialogs[0].message === 'Hello from alert' &&
+        dialogs[1].dialogType === 'confirm' &&
+        dialogs[1].message === 'Proceed?' &&
+        dialogs[2].dialogType === 'confirm' &&
+        dialogs[2].message === 'Proceed?' &&
+        dialogs[3].dialogType === 'prompt' &&
+        dialogs[3].message === 'Name?' &&
+        dialogs[3].defaultValue === 'default';
+
+      const passed =
+        dlgLoaded.ok &&
+        alertOk.ok &&
+        confirmTrueOk.ok &&
+        confirmFalseOk.ok &&
+        promptOk.ok &&
+        eventsOk;
+      record(
+        'Scenario 12: Native Dialogs (alert, confirm true/false, prompt)',
+        passed,
+        `alert=${alertOk.ok}, confirmTrue=${confirmTrueOk.ok}, confirmFalse=${confirmFalseOk.ok}, prompt=${promptOk.ok}, events=${dialogs.length}(ok=${eventsOk})`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 13: File Upload (<input type="file">) & Authenticated Download
+    // =========================================================================
+    {
+      await page.evaluate((u) => {
+        window.__fileChoosers = [];
+        window.__downloads = [];
+        if (!window.__fileListenersInstalled) {
+          window.__fileListenersInstalled = true;
+          window.__bib.on('file_chooser', (ev) => {
+            window.__fileChoosers.push(ev);
+            window.__bib.respondToFileChooser(ev.chooserId, [
+              {
+                name: 'notes.txt',
+                mimeType: 'text/plain',
+                dataBase64: btoa('hello upload!'),
+              },
+            ]);
+          });
+          window.__bib.on('download', (ev) => {
+            window.__downloads.push(ev);
+          });
+        }
+        window.__bib.navigate(u);
+      }, `${origin}/target/files`);
+
+      const filesLoaded = await waitForMirror(
+        page,
+        '#vp1',
+        () => ({ ok: document.getElementById('files-title')?.textContent === 'Files Lab' }),
+        null,
+        10_000
+      );
+      const frame = await getMirrorFrame(page, '#vp1');
+
+      await frame.locator('#upload-in').click();
+      const uploadOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const val = document.getElementById('upload-out')?.textContent || '';
+          return { ok: val === 'uploaded=notes.txt|text/plain|hello upload!', val };
+        },
+        null,
+        10_000
+      );
+
+      await frame.locator('#download-link').click();
+      await page.waitForFunction(
+        () =>
+          window.__downloads.some(
+            (d) => typeof d.downloadUrl === 'string' && d.downloadUrl.startsWith('/__bib_download__?')
+          ),
+        null,
+        { timeout: 10_000 }
+      );
+      const dlEvent = await page.evaluate(() =>
+        window.__downloads.find(
+          (d) => typeof d.downloadUrl === 'string' && d.downloadUrl.startsWith('/__bib_download__?')
+        )
+      );
+
+      const dlResp = await fetch(`${origin}${dlEvent.downloadUrl}`);
+      const dlBody = await dlResp.text();
+      const dlDisp = dlResp.headers.get('content-disposition') || '';
+      const dlNosniff = dlResp.headers.get('x-content-type-options') || '';
+      const dlOk =
+        dlResp.status === 200 &&
+        dlDisp.includes('attachment') &&
+        dlDisp.includes('report.txt') &&
+        dlNosniff === 'nosniff' &&
+        dlBody === 'AUTH_DOWNLOAD_OK';
+
+      const badUrl = new URL(`${origin}${dlEvent.downloadUrl}`);
+      badUrl.searchParams.set('tok', 'wrong_token');
+      const badResp = await fetch(badUrl.toString());
+      const badTokBlocked = badResp.status === 403;
+
+      const passed = filesLoaded.ok && uploadOk.ok && dlOk && badTokBlocked;
+      record(
+        'Scenario 13: File Upload & Authenticated Download (/__bib_download__)',
+        passed,
+        `upload=${uploadOk.ok}("${uploadOk.val || ''}"), download=${dlResp.status}(dispOk=${dlDisp.includes('attachment') && dlDisp.includes('report.txt')}, nosniff=${dlNosniff}), badTok=${badResp.status}`
+      );
+    }
+
+    // =========================================================================
+    // Scenario 14: Security Hardening & Bug Regressions
+    // =========================================================================
+    {
+      await page.evaluate((u) => window.__bib.navigate(u), `${origin}/target/hardening`);
+
+      const hardeningLoaded = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const title = document.getElementById('hardening-title')?.textContent || '';
+          const ifr = document.getElementById('nested-cv-frame');
+          const cdoc = ifr && ifr.contentDocument;
+          const cv = cdoc?.getElementById('nested-cv');
+          const drawn = cv?.getAttribute('data-bib-canvas-drawn') || '';
+          const sdLive =
+            document.getElementById('sd-host')?.shadowRoot?.getElementById('sd-live')?.textContent || '';
+          let pixelBlue = false;
+          let pixel = null;
+          if (cv && cv.width > 0 && cv.height > 0) {
+            const ctx = cv.getContext('2d');
+            if (ctx) {
+              const d = ctx.getImageData(Math.floor(cv.width / 2), Math.floor(cv.height / 2), 1, 1).data;
+              pixel = [d[0], d[1], d[2], d[3]];
+              pixelBlue = d[0] < 40 && d[1] > 100 && d[2] > 160 && d[3] === 255;
+            }
+          }
+          return {
+            ok: title === 'Hardening Page' && Boolean(drawn) && pixelBlue && sdLive === 'initial',
+            title,
+            hasDrawn: Boolean(drawn),
+            pixelBlue,
+            pixel,
+            sdLive,
+          };
+        },
+        null,
+        10_000
+      );
+
+      // Give any XSS / meta-refresh payloads a moment to fire if they were not neutralized
+      await page.waitForTimeout(600);
+
+      const frame = await getMirrorFrame(page, '#vp1');
+      const securityChecks = await page.evaluate(() => {
+        const ifr = document.querySelector('#vp1 iframe');
+        const doc = ifr?.contentDocument;
+        const cspMeta = doc?.head?.querySelector('meta[http-equiv="Content-Security-Policy"]');
+        const cspContent = cspMeta?.getAttribute('content') || '';
+        const refreshCount = doc ? doc.querySelectorAll('meta[http-equiv="refresh"]').length : -1;
+
+        // Actively attempt to inject and run a script inside the mirror document to prove CSP blocks it
+        let cspBypassUndefined = false;
+        if (doc?.head && ifr?.contentWindow) {
+          const probe = doc.createElement('script');
+          probe.textContent = 'window.__cspBypass = 1;';
+          doc.head.appendChild(probe);
+          cspBypassUndefined = typeof ifr.contentWindow.__cspBypass === 'undefined';
+        }
+
+        return {
+          hostXssUndefined: typeof window.__xss === 'undefined',
+          cspNoScripts: cspContent.includes("script-src 'none'"),
+          cspBypassUndefined,
+          refreshCount,
+          urlOnHardening: String(window.__bib.url || '').includes('/target/hardening'),
+        };
+      });
+
+      const mirrorSecurity = await frame.evaluate(() => {
+        const title = document.getElementById('hardening-title')?.textContent || '';
+        const ifr = document.getElementById('nested-cv-frame');
+        const cdoc = ifr && ifr.contentDocument;
+        const cv = cdoc?.getElementById('nested-cv');
+        const rect = cv ? cv.getBoundingClientRect() : null;
+        let pixel = null;
+        let pixelBlue = false;
+        if (cv && cv.width > 0 && cv.height > 0) {
+          const ctx = cv.getContext('2d');
+          if (ctx) {
+            const d = ctx.getImageData(Math.floor(cv.width / 2), Math.floor(cv.height / 2), 1, 1).data;
+            pixel = [d[0], d[1], d[2], d[3]];
+            pixelBlue = d[0] < 40 && d[1] > 100 && d[2] > 160 && d[3] === 255;
+          }
+        }
+        return {
+          mirrorXssUndefined: typeof window.__xss === 'undefined',
+          title,
+          nestedScriptCount: cdoc ? cdoc.querySelectorAll('script').length : -1,
+          nestedHasDrawn: Boolean(cv?.getAttribute('data-bib-canvas-drawn')),
+          nestedRectW: rect ? rect.width : 0,
+          nestedRectH: rect ? rect.height : 0,
+          nestedPixel: pixel,
+          nestedPixelBlue: pixelBlue,
+        };
+      });
+
+      // Spoofed postMessage MUST be ignored
+      await page.evaluate(() => {
+        window.postMessage(
+          { __bib_dom_ev: true, frameKey: 'f0', payload: { type: 'navigate', url: 'http://127.0.0.1/spoofed' } },
+          '*'
+        );
+      });
+      await page.waitForTimeout(300);
+      const spoofIgnored = await page.evaluate(() =>
+        String(window.__bib.url || '').includes('/target/hardening')
+      );
+
+      // Clicking nested canvas inside nested iframe with zero <script> tags & no Shadow DOM
+      await frame.frameLocator('#nested-cv-frame').locator('#nested-cv').click();
+      const nestedCanvasClickOk = await waitForMirror(
+        page,
+        '#vp1',
+        () => {
+          const ifr = document.getElementById('nested-cv-frame');
+          const cdoc = ifr && ifr.contentDocument;
+          const out = cdoc?.getElementById('nested-cv-out')?.textContent || '';
+          return { ok: out === 'clicked', out };
+        },
+        null,
+        8000
+      );
+
+      // Open Shadow DOM live update must propagate via MutationObserver in < 1200ms (well before 3000ms fallback poll)
+      const sdStart = Date.now();
+      await frame.locator('#sd-trigger').click();
+      let sdUpdated = false;
+      let sdElapsedMs = -1;
+      while (Date.now() - sdStart < 2500) {
+        const val = await frame.evaluate(
+          () => document.getElementById('sd-host')?.shadowRoot?.getElementById('sd-live')?.textContent || ''
+        );
+        if (val === 'shadow_updated') {
+          sdUpdated = true;
+          sdElapsedMs = Date.now() - sdStart;
+          break;
+        }
+        await page.waitForTimeout(40);
+      }
+      const shadowFastOk = sdUpdated && sdElapsedMs >= 0 && sdElapsedMs < 1200;
+
+      // SSRF redirect blocking and asset token enforcement
+      const redirectResp = await fetch(
+        `${origin}/__bib_asset__?url=${encodeURIComponent(origin + '/target/asset-redirect-blocked')}`
+      );
+      const sid = await page.evaluate(() => window.__bib.sessionId);
+      const badAssetTokResp = await fetch(
+        `${origin}/__bib_asset__?sid=${encodeURIComponent(sid)}&tok=invalid_tok&url=${encodeURIComponent(origin + '/target/logo.svg')}`
+      );
+
+      const nestedRectOk = mirrorSecurity.nestedRectW >= 150 && mirrorSecurity.nestedRectH >= 50;
+      const passed =
+        hardeningLoaded.ok &&
+        securityChecks.hostXssUndefined &&
+        mirrorSecurity.mirrorXssUndefined &&
+        pageErrors.length === 0 &&
+        securityChecks.urlOnHardening &&
+        mirrorSecurity.title === 'Hardening Page' &&
+        securityChecks.refreshCount === 0 &&
+        securityChecks.cspNoScripts &&
+        securityChecks.cspBypassUndefined &&
+        spoofIgnored &&
+        mirrorSecurity.nestedScriptCount === 0 &&
+        mirrorSecurity.nestedHasDrawn &&
+        nestedRectOk &&
+        mirrorSecurity.nestedPixelBlue &&
+        nestedCanvasClickOk.ok &&
+        shadowFastOk &&
+        redirectResp.status === 403 &&
+        badAssetTokResp.status === 403;
+
+      record(
+        'Scenario 14: Security Hardening, Nested Canvas (No Shadow DOM), Shadow DOM Observer & SSRF/Token Guards',
+        passed,
+        `xssBlocked=${securityChecks.hostXssUndefined && mirrorSecurity.mirrorXssUndefined}, csp=${securityChecks.cspNoScripts}, cspEnforced=${securityChecks.cspBypassUndefined}, refreshCount=${securityChecks.refreshCount}, onHardening=${securityChecks.urlOnHardening}, spoofIgnored=${spoofIgnored}, nestedScripts=${mirrorSecurity.nestedScriptCount}, nestedRect=${Math.round(mirrorSecurity.nestedRectW)}x${Math.round(mirrorSecurity.nestedRectH)}, nestedPx=${JSON.stringify(mirrorSecurity.nestedPixel)}, nestedClick=${nestedCanvasClickOk.ok}, shadowMs=${sdElapsedMs}, ssrfRedirect=${redirectResp.status}, badAssetTok=${badAssetTokResp.status}, pageErrors=${pageErrors.length}`
       );
     }
 
