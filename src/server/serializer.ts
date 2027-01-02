@@ -584,12 +584,12 @@ export async function serializeFrameRecursive(
           clone.removeAttribute('csp');
           clone.removeAttribute('credentialless');
           clone.removeAttribute('referrerpolicy');
-          // All untrusted site scripts are stripped from mirrored srcdoc documents; allow scripts
-          // only when explicitly opted in via `allowMirrorScripts`.
-          clone.setAttribute(
-            'sandbox',
-            allowMirrorScripts ? 'allow-scripts allow-same-origin allow-forms' : 'allow-same-origin allow-forms'
-          );
+          // `allow-scripts` is required by the HTML Living Standard so Chromium renders `<canvas>`
+          // as a replaced element with its bitmap instead of collapsing it to 0x0/blank. Script
+          // execution remains blocked by default via the `<meta http-equiv="Content-Security-Policy"
+          // content="script-src 'none'; object-src 'none'; base-uri 'none';" />` tag in `fullDocumentHtml`
+          // unless `allowMirrorScripts: true`.
+          clone.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
           if (marker && childMap[marker]) {
             clone.setAttribute('data-bib-frame-key', childMap[marker]!.frameKey);
             clone.setAttribute('srcdoc', childMap[marker]!.html);
