@@ -18,14 +18,20 @@ export interface SerializedFrameResult {
   hasStreamCanvas: boolean;
   /** Primary large `<canvas>` locator (`frameKey` + `bibId`) when `hasStreamCanvas` is `true`. */
   primaryStreamCanvas?: { frameKey: string; bibId: string; width: number; height: number };
+  scrollTop: number;
+  scrollLeft: number;
 }
 
 export interface SerializeFrameConfig {
   sessionId: string;
   assetPath: string;
+  assetToken?: string;
+  allowMirrorScripts?: boolean;
   maxIframeDepth?: number;
   canvasQuality?: number;
 }
+
+const isSafeFrameKey = (key: string): boolean => /^[a-zA-Z0-9_-]{1,64}$/.test(key);
 
 /**
  * Serializes a Playwright `Frame`'s live DOM, active CSSOM (`styleSheets` +
@@ -76,7 +82,18 @@ export async function serializeFrameRecursive(
           if (!hasContent) continue;
         }
         elHandle = await child.frameElement();
-        const childKey = `${frameKey}_${idx}`;
+        const stableId = await elHandle.evaluate((el) => {
+          const domEl = el as Element;
+          const existing = domEl.getAttribute('data-bib-frame-id');
+          if (existing && /^\d+$/.test(existing)) return existing;
+          const ownerWin = (domEl.ownerDocument?.defaultView || window) as unknown as { __bibNextFrameId?: number };
+          if (typeof ownerWin.__bibNextFrameId !== 'number') ownerWin.__bibNextFrameId = 1;
+          const next = String(ownerWin.__bibNextFrameId++);
+          domEl.setAttribute('data-bib-frame-id', next);
+          return next;
+        });
+        const childKey = `${frameKey}_f${stableId}`;
+        if (!isSafeFrameKey(childKey)) continue;
         const marker = `bibframe_${childKey}`;
         await elHandle.evaluate(
           (el, m) => (el as Element).setAttribute('data-bib-child-frame', m),
@@ -104,54 +121,205 @@ export async function serializeFrameRecursive(
   const quality = Math.max(0.1, Math.min(1, config.canvasQuality ?? 0.75));
 
   const res = await frame.evaluate(
-    ({ frameKey: fKey, sid, assetPath, childMap, canvasQuality }) => {
+    ({ frameKey: fKey, sid, assetPath, assetToken, allowMirrorScripts, childMap, canvasQuality }) => {
       const baseUrl = window.location.href;
       const sidParam = sid ? `sid=${encodeURIComponent(sid)}&` : '';
+      const tokParam = assetToken ? `tok=${encodeURIComponent(assetToken)}&` : '';
+      const assetQueryPrefix = `${assetPath}?${sidParam}${tokParam}url=`;
+
+      const escapeHtmlAttr = (s: string): string =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+      const escapeHtmlText = (s: string): string =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+      const isUnsafeUri = (raw: string): boolean => {
+        const cleaned = raw.replace(/[\x00-\x20]+/g, '');
+        return /^(?:(?:javascript|vbscript):|data:(?:text\/html|application\/xhtml\+xml)(?:[:;,]|$))/i.test(cleaned);
+      };
+
+      const BLOCKED_TAGS = new Set(['script', 'noscript', 'object', 'embed', 'applet', 'base']);
+      const URI_ATTRS = new Set(['href', 'xlink:href', 'src', 'poster', 'data', 'action', 'background']);
 
       const toAsset = (raw: string | null): string => {
         if (!raw) return '';
         const t = raw.trim();
+        if (!t || isUnsafeUri(t)) return '';
+        const cleaned = t.replace(/[\x00-\x20]+/g, '').toLowerCase();
         if (
-          !t ||
-          t.startsWith('data:') ||
-          t.startsWith('blob:') ||
-          t.startsWith('#') ||
-          t.startsWith('javascript:') ||
+          cleaned.startsWith('data:') ||
+          cleaned.startsWith('blob:') ||
+          cleaned.startsWith('#') ||
           t.startsWith(assetPath)
         ) {
           return raw;
         }
         try {
           const abs = new URL(t, baseUrl).href;
-          return `${assetPath}?${sidParam}url=${encodeURIComponent(abs)}`;
+          return `${assetQueryPrefix}${encodeURIComponent(abs)}`;
         } catch {
           return raw;
         }
       };
 
+      const toAssetPreservingFragment = (raw: string): string => {
+        const t = raw.trim();
+        if (!t) return '';
+        const cleaned = t.replace(/[\x00-\x20]+/g, '').toLowerCase();
+        if (cleaned.startsWith('#') || cleaned.startsWith('data:') || cleaned.startsWith('blob:')) {
+          return isUnsafeUri(t) ? '' : raw;
+        }
+        if (isUnsafeUri(t)) return '';
+        const hashIdx = t.indexOf('#');
+        if (hashIdx > 0) {
+          const basePart = t.slice(0, hashIdx);
+          const frag = t.slice(hashIdx);
+          const rewritten = toAsset(basePart);
+          return rewritten ? `${rewritten}${frag}` : '';
+        }
+        return toAsset(t);
+      };
+
+      const shouldIgnoreCssUrl = (rawUrl: string): boolean => {
+        const t = rawUrl.trim();
+        if (!t) return true;
+        const cleaned = t.replace(/[\x00-\x20]+/g, '').toLowerCase();
+        return (
+          cleaned.startsWith('data:') ||
+          cleaned.startsWith('blob:') ||
+          cleaned.startsWith('javascript:') ||
+          cleaned.startsWith('vbscript:') ||
+          cleaned.startsWith('#') ||
+          t.startsWith(assetPath)
+        );
+      };
+
+      const rewriteSingleCssUrl = (rawUrl: string, cssBase: string): string | null => {
+        const t = rawUrl.trim();
+        if (shouldIgnoreCssUrl(t)) return null;
+        try {
+          const abs = new URL(t, cssBase).href;
+          return `${assetQueryPrefix}${encodeURIComponent(abs)}`;
+        } catch {
+          return null;
+        }
+      };
+
+      const rewriteImageSets = (input: string, cssBase: string): string => {
+        const re = /(?:-webkit-)?image-set\(/gi;
+        let out = '';
+        let lastIdx = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(input)) !== null) {
+          const start = m.index;
+          const prev = start > 0 ? input[start - 1]! : '';
+          if (prev && /[a-zA-Z0-9_-]/.test(prev)) {
+            continue;
+          }
+          const openEnd = start + m[0].length;
+          let depth = 1;
+          let pos = openEnd;
+          let inQuote: string | null = null;
+          while (pos < input.length && depth > 0) {
+            const ch = input[pos]!;
+            if (inQuote) {
+              if (ch === '\\') {
+                pos += 2;
+                continue;
+              }
+              if (ch === inQuote) inQuote = null;
+            } else {
+              if (ch === '"' || ch === "'") inQuote = ch;
+              else if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+            }
+            pos++;
+          }
+          if (depth !== 0) break;
+          const body = input.slice(openEnd, pos - 1);
+          // Rewrite standalone quoted URLs inside image-set() while leaving url(...) and type(...) untouched.
+          let rewrittenBody = '';
+          let bPos = 0;
+          while (bPos < body.length) {
+            const bPrev = bPos > 0 ? body[bPos - 1]! : '';
+            const fnMatch =
+              !bPrev || !/[a-zA-Z0-9_-]/.test(bPrev) ? /^(?:url|type)\(/i.exec(body.slice(bPos)) : null;
+            if (fnMatch) {
+              let fDepth = 1;
+              let fPos = bPos + fnMatch[0].length;
+              let fQuote: string | null = null;
+              while (fPos < body.length && fDepth > 0) {
+                const ch = body[fPos]!;
+                if (fQuote) {
+                  if (ch === '\\') {
+                    fPos += 2;
+                    continue;
+                  }
+                  if (ch === fQuote) fQuote = null;
+                } else {
+                  if (ch === '"' || ch === "'") fQuote = ch;
+                  else if (ch === '(') fDepth++;
+                  else if (ch === ')') fDepth--;
+                }
+                fPos++;
+              }
+              rewrittenBody += body.slice(bPos, fPos);
+              bPos = fPos;
+              continue;
+            }
+            const ch = body[bPos]!;
+            if (ch === '"' || ch === "'") {
+              const q = ch;
+              let endQ = bPos + 1;
+              while (endQ < body.length) {
+                const qc = body[endQ]!;
+                if (qc === '\\') {
+                  endQ += 2;
+                  continue;
+                }
+                if (qc === q) break;
+                endQ++;
+              }
+              if (endQ < body.length) {
+                const rawUrl = body.slice(bPos + 1, endQ);
+                const rewritten = rewriteSingleCssUrl(rawUrl, cssBase);
+                rewrittenBody += rewritten ? `${q}${rewritten}${q}` : body.slice(bPos, endQ + 1);
+                bPos = endQ + 1;
+                continue;
+              }
+            }
+            rewrittenBody += ch;
+            bPos++;
+          }
+          out += input.slice(lastIdx, openEnd) + rewrittenBody + ')';
+          lastIdx = pos;
+          re.lastIndex = pos;
+        }
+        return out + input.slice(lastIdx);
+      };
+
       const rewriteCss = (css: string, cssBase: string): string => {
-        const withUrls = css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (match, quote, rawUrl) => {
-          const t = String(rawUrl).trim();
-          if (!t || t.startsWith('data:') || t.startsWith('#') || t.startsWith(assetPath)) {
-            return match;
+        const withUrls = css.replace(
+          /url\(\s*(?:'([^']+)'|"([^"]+)"|([^)'"]+))\s*\)/gi,
+          (match, sq: string | undefined, dq: string | undefined, uq: string | undefined) => {
+            const rawUrl = sq ?? dq ?? uq ?? '';
+            const quote = sq !== undefined ? "'" : dq !== undefined ? '"' : '';
+            const rewritten = rewriteSingleCssUrl(rawUrl, cssBase);
+            return rewritten ? `url(${quote}${rewritten}${quote})` : match;
           }
-          try {
-            const abs = new URL(t, cssBase).href;
-            return `url(${quote}${assetPath}?${sidParam}url=${encodeURIComponent(abs)}${quote})`;
-          } catch {
-            return match;
+        );
+        const withImports = withUrls.replace(
+          /@import\s+(['"])([^'"]+)\1/gi,
+          (match, quote: string, rawUrl: string) => {
+            const rewritten = rewriteSingleCssUrl(rawUrl, cssBase);
+            return rewritten ? `@import ${quote}${rewritten}${quote}` : match;
           }
-        });
-        return withUrls.replace(/@import\s+(['"])([^'"]+)\1/gi, (match, quote, rawUrl) => {
-          const t = String(rawUrl).trim();
-          if (!t || t.startsWith('data:') || t.startsWith(assetPath)) return match;
-          try {
-            const abs = new URL(t, cssBase).href;
-            return `@import ${quote}${assetPath}?${sidParam}url=${encodeURIComponent(abs)}${quote}`;
-          } catch {
-            return match;
-          }
-        });
+        );
+        return rewriteImageSets(withImports, cssBase);
       };
 
       // Persistent monotonic ID counter keeps `data-bib-id` stable across snapshots
@@ -245,9 +413,18 @@ export async function serializeFrameRecursive(
 
         const srcEl = sourceNode as HTMLElement;
         const tag = srcEl.tagName.toLowerCase();
-        if (tag === 'script' || tag === 'noscript') return null;
-        if (tag === 'meta' && (srcEl.getAttribute('http-equiv') ?? '').toLowerCase() === 'content-security-policy') {
-          return null;
+        if (BLOCKED_TAGS.has(tag)) return null;
+        if (tag === 'meta') {
+          const httpEquiv = (srcEl.getAttribute('http-equiv') ?? '').trim().toLowerCase();
+          if (httpEquiv === 'content-security-policy' || httpEquiv === 'refresh') {
+            return null;
+          }
+        }
+        if (tag === 'animate' || tag === 'set' || tag === 'animatetransform') {
+          const attrName = (srcEl.getAttribute('attributeName') ?? '').trim().toLowerCase();
+          if (attrName === 'href' || attrName === 'xlink:href' || attrName === 'src' || attrName.startsWith('on')) {
+            return null;
+          }
         }
         // Top-level stylesheets inside <body> are already captured in `styles[]`
         if (!inShadow && tag === 'style') return null;
@@ -264,7 +441,18 @@ export async function serializeFrameRecursive(
         for (let i = 0; i < srcEl.attributes.length; i++) {
           const attr = srcEl.attributes[i]!;
           const nameLower = attr.name.toLowerCase();
-          if (nameLower.startsWith('on') || nameLower === 'integrity' || nameLower === 'nonce') continue;
+          if (
+            nameLower.startsWith('on') ||
+            nameLower === 'integrity' ||
+            nameLower === 'nonce' ||
+            nameLower === 'formaction' ||
+            nameLower === 'srcdoc'
+          ) {
+            continue;
+          }
+          if (URI_ATTRS.has(nameLower) && isUnsafeUri(attr.value)) {
+            continue;
+          }
           try {
             clone.setAttribute(attr.name, attr.value);
           } catch {
@@ -278,14 +466,22 @@ export async function serializeFrameRecursive(
         }
         if (inShadow && tag === 'link' && (srcEl.getAttribute('rel') ?? '').toLowerCase().includes('stylesheet')) {
           const href = clone.getAttribute('href');
-          if (href) clone.setAttribute('href', toAsset(href));
+          if (href) {
+            const nextHref = toAsset(href);
+            if (nextHref) clone.setAttribute('href', nextHref);
+            else clone.removeAttribute('href');
+          }
           return clone;
         }
 
         // Preserve live form control properties (DOM attributes do not track user edits)
         if (tag === 'input') {
           const inp = srcEl as HTMLInputElement;
-          if (inp.type === 'checkbox' || inp.type === 'radio') {
+          const inputType = (inp.type || '').toLowerCase();
+          if (inputType === 'file') {
+            clone.setAttribute('data-bib-file-input', '1');
+            clone.removeAttribute('value');
+          } else if (inputType === 'checkbox' || inputType === 'radio') {
             if (inp.checked) clone.setAttribute('checked', 'checked');
             else clone.removeAttribute('checked');
           } else {
@@ -294,30 +490,80 @@ export async function serializeFrameRecursive(
         } else if (tag === 'textarea') {
           clone.textContent = (srcEl as HTMLTextAreaElement).value ?? '';
         } else if (tag === 'select') {
-          clone.setAttribute('data-bib-selected', (srcEl as HTMLSelectElement).value ?? '');
+          const sel = srcEl as HTMLSelectElement;
+          if (sel.multiple) {
+            clone.setAttribute('data-bib-multiple', '1');
+            clone.setAttribute(
+              'data-bib-selected',
+              JSON.stringify(Array.from(sel.selectedOptions).map((o) => o.value))
+            );
+          } else {
+            clone.setAttribute('data-bib-selected', sel.value ?? '');
+          }
+        } else if (tag === 'option') {
+          const srcOpt = srcEl as HTMLOptionElement;
+          if (srcOpt.selected) clone.setAttribute('selected', 'selected');
+          else clone.removeAttribute('selected');
         }
 
         // Rewrite asset references and neutralize direct host navigation
         if (tag === 'img' || tag === 'source' || tag === 'video' || tag === 'audio') {
           const src = clone.getAttribute('src');
-          if (src) clone.setAttribute('src', toAsset(src));
+          if (src) {
+            const nextSrc = toAsset(src);
+            if (nextSrc) clone.setAttribute('src', nextSrc);
+            else clone.removeAttribute('src');
+          }
+          if (tag === 'video') {
+            const poster = clone.getAttribute('poster');
+            if (poster) {
+              const nextPoster = toAsset(poster);
+              if (nextPoster) clone.setAttribute('poster', nextPoster);
+              else clone.removeAttribute('poster');
+            }
+          }
           const srcset = clone.getAttribute('srcset');
           if (srcset) {
             const rewrittenSrcset = srcset
               .split(',')
+              .map((part) => part.trim())
+              .filter(Boolean)
               .map((part) => {
-                const p = part.trim().split(/\s+/);
-                if (p[0]) p[0] = toAsset(p[0]);
+                const p = part.split(/\s+/);
+                if (!p[0] || isUnsafeUri(p[0])) return '';
+                const next = toAsset(p[0]);
+                if (!next) return '';
+                p[0] = next;
                 return p.join(' ');
               })
+              .filter(Boolean)
               .join(', ');
-            clone.setAttribute('srcset', rewrittenSrcset);
+            if (rewrittenSrcset) clone.setAttribute('srcset', rewrittenSrcset);
+            else clone.removeAttribute('srcset');
           }
-        } else if (tag === 'a') {
+        } else if (tag === 'image' || tag === 'use') {
           const href = clone.getAttribute('href');
           if (href) {
-            clone.setAttribute('data-bib-href', href);
-            clone.setAttribute('href', 'javascript:void(0)');
+            const next = toAssetPreservingFragment(href);
+            if (next) clone.setAttribute('href', next);
+            else clone.removeAttribute('href');
+          }
+          const xlinkHref = clone.getAttribute('xlink:href');
+          if (xlinkHref) {
+            const next = toAssetPreservingFragment(xlinkHref);
+            if (next) clone.setAttribute('xlink:href', next);
+            else clone.removeAttribute('xlink:href');
+          }
+        } else if (tag === 'a') {
+          const rawHref = clone.getAttribute('href') || clone.getAttribute('xlink:href');
+          if (rawHref && !isUnsafeUri(rawHref)) {
+            clone.setAttribute('data-bib-href', rawHref);
+            clone.setAttribute('href', '#');
+          } else if (clone.hasAttribute('href')) {
+            clone.removeAttribute('href');
+          }
+          if (clone.hasAttribute('xlink:href')) {
+            clone.removeAttribute('xlink:href');
           }
           const targetAttr = clone.getAttribute('target');
           if (targetAttr) {
@@ -338,9 +584,12 @@ export async function serializeFrameRecursive(
           clone.removeAttribute('csp');
           clone.removeAttribute('credentialless');
           clone.removeAttribute('referrerpolicy');
-          // Normalize sandbox so mirrored srcdoc iframes can run our lightweight nestedBridge
-          // and resolve relative `/__bib_asset__` URLs (all untrusted site scripts are stripped).
-          clone.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          // All untrusted site scripts are stripped from mirrored srcdoc documents; allow scripts
+          // only when explicitly opted in via `allowMirrorScripts`.
+          clone.setAttribute(
+            'sandbox',
+            allowMirrorScripts ? 'allow-scripts allow-same-origin allow-forms' : 'allow-same-origin allow-forms'
+          );
           if (marker && childMap[marker]) {
             clone.setAttribute('data-bib-frame-key', childMap[marker]!.frameKey);
             clone.setAttribute('srcdoc', childMap[marker]!.html);
@@ -391,8 +640,15 @@ export async function serializeFrameRecursive(
           }
         }
 
+        const bgAttr = clone.getAttribute('background');
+        if (bgAttr) {
+          const nextBg = toAsset(bgAttr);
+          if (nextBg) clone.setAttribute('background', nextBg);
+          else clone.removeAttribute('background');
+        }
+
         const inlineStyle = clone.getAttribute('style');
-        if (inlineStyle && inlineStyle.includes('url(')) {
+        if (inlineStyle && /url\(|image-set\(/i.test(inlineStyle)) {
           clone.setAttribute('style', rewriteCss(inlineStyle, baseUrl));
         }
 
@@ -431,17 +687,7 @@ export async function serializeFrameRecursive(
         if (tag !== 'textarea') {
           for (let j = 0; j < srcEl.childNodes.length; j++) {
             const c = cloneAndSanitize(srcEl.childNodes[j]!, inShadow);
-            if (c) {
-              if (tag === 'select' && c.nodeType === Node.ELEMENT_NODE && (c as Element).tagName.toLowerCase() === 'option') {
-                const opt = c as HTMLOptionElement;
-                if (opt.value === (srcEl as HTMLSelectElement).value) {
-                  opt.setAttribute('selected', 'selected');
-                } else {
-                  opt.removeAttribute('selected');
-                }
-              }
-              clone.appendChild(c);
-            }
+            if (c) clone.appendChild(c);
           }
         }
 
@@ -467,181 +713,30 @@ export async function serializeFrameRecursive(
       if (fKey !== 'f0') {
         const headTags = styles
           .map((s) => {
-            const mediaAttr = s.media ? ` media="${s.media.replace(/"/g, '&quot;')}"` : '';
-            const keyAttr = ` data-bib-sk="${s.key.replace(/"/g, '&quot;')}"`;
+            const mediaAttr = s.media ? ` media="${escapeHtmlAttr(s.media)}"` : '';
+            const keyAttr = ` data-bib-sk="${escapeHtmlAttr(s.key)}"`;
             if (s.kind === 'link') {
-              return `<link rel="stylesheet" href="${s.content.replace(/"/g, '&quot;')}"${mediaAttr}${keyAttr} />`;
+              return `<link rel="stylesheet" href="${escapeHtmlAttr(s.content)}"${mediaAttr}${keyAttr} />`;
             }
             return `<style${mediaAttr}${keyAttr}>${s.content.replace(/<\/style/gi, '<\\/style')}</style>`;
           })
           .join('\n');
 
-        const safeTitle = (document.title || baseUrl).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const nestedBridge = `<script>
-(function(){
-  if (window.__BIB_NESTED_BRIDGE__) return;
-  window.__BIB_NESTED_BRIDGE__ = true;
-  var FRAME_KEY = ${JSON.stringify(fKey)};
-  var pendingInput = null;
-  function emit(msg) {
-    try { window.top.postMessage({ __bib_dom_ev: true, frameKey: FRAME_KEY, payload: msg }, '*'); } catch(e) {}
-  }
-  function flushInput() {
-    if (!pendingInput) return;
-    clearTimeout(pendingInput.t);
-    var p = pendingInput;
-    pendingInput = null;
-    emit({ type: 'input', bibId: p.bibId, value: p.value });
-  }
-  function findHit(e) {
-    var path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
-    for (var i = 0; i < path.length; i++) {
-      var n = path[i];
-      if (n && n.nodeType === 1 && n.getAttribute) {
-        var id = n.getAttribute('data-bib-id');
-        if (id) return { bibId: id, el: n };
-      }
-    }
-    return { bibId: null, el: e.target };
-  }
-  function hydrate(root) {
-    var tpls = (root || document).querySelectorAll('template[data-bib-shadow="open"]');
-    for (var i = 0; i < tpls.length; i++) {
-      var tpl = tpls[i], host = tpl.parentElement;
-      if (!host) continue;
-      try {
-        var sr = host.shadowRoot || host.attachShadow({ mode: 'open' });
-        sr.innerHTML = '';
-        sr.appendChild(tpl.content.cloneNode(true));
-        tpl.remove();
-        hydrate(sr);
-      } catch(e) {}
-      var canvases = (root || document).querySelectorAll('canvas[data-bib-canvas-img]');
-      for (var cIdx = 0; cIdx < canvases.length; cIdx++) {
-        (function(cv) {
-          var src = cv.getAttribute('data-bib-canvas-img');
-          if (!src || cv.getAttribute('data-bib-canvas-drawn') === src) return;
-          cv.setAttribute('data-bib-canvas-drawn', src);
-          var im = new Image();
-          im.onload = function() {
-            var cx = cv.getContext('2d');
-            if (cx) cx.drawImage(im, 0, 0, cv.width, cv.height);
-          };
-          im.src = src;
-        })(canvases[cIdx]);
-      }
-    }
-  }
-  function isCanvas(el) { return Boolean(el && el.tagName && el.tagName.toLowerCase() === 'canvas'); }
-  function relCoords(el, cx, cy) {
-    var r = el.getBoundingClientRect();
-    return {
-      relX: r.width > 0 ? Math.max(0, Math.min(1, (cx - r.left) / r.width)) : 0,
-      relY: r.height > 0 ? Math.max(0, Math.min(1, (cy - r.top) / r.height)) : 0
-    };
-  }
-  var lastMove = 0, downCanvas = null;
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function(){ hydrate(document); });
-  else hydrate(document);
-  document.addEventListener('mousedown', function(e) {
-    var hit = findHit(e);
-    if (!isCanvas(hit.el)) return;
-    e.preventDefault();
-    try { hit.el.focus(); } catch(err) {}
-    downCanvas = hit;
-    var rc = relCoords(hit.el, e.clientX, e.clientY);
-    emit({ type: 'pointer', action: 'down', button: e.button, bibId: hit.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
-  }, true);
-  document.addEventListener('mouseup', function(e) {
-    var hit = findHit(e);
-    var target = isCanvas(hit.el) ? hit : downCanvas;
-    if (!target || !isCanvas(target.el)) return;
-    downCanvas = null;
-    var rc = relCoords(target.el, e.clientX, e.clientY);
-    emit({ type: 'pointer', action: 'up', button: e.button, bibId: target.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
-  }, true);
-  document.addEventListener('mousemove', function(e) {
-    var hit = findHit(e);
-    var target = isCanvas(hit.el) ? hit : downCanvas;
-    if (!target || !isCanvas(target.el)) return;
-    var now = Date.now();
-    if (now - lastMove < 45) return;
-    lastMove = now;
-    var rc = relCoords(target.el, e.clientX, e.clientY);
-    emit({ type: 'pointer', action: 'move', bibId: target.bibId, relX: rc.relX, relY: rc.relY, x: e.clientX, y: e.clientY });
-  }, true);
-  document.addEventListener('contextmenu', function(e) {
-    var hit = findHit(e);
-    if (!isCanvas(hit.el)) return;
-    e.preventDefault();
-  }, true);
-  document.addEventListener('wheel', function(e) {
-    var hit = findHit(e);
-    if (!isCanvas(hit.el)) return;
-    e.preventDefault();
-    var rc = relCoords(hit.el, e.clientX, e.clientY);
-    emit({ type: 'wheel', bibId: hit.bibId, relX: rc.relX, relY: rc.relY, deltaX: e.deltaX, deltaY: e.deltaY });
-  }, { capture: true, passive: false });
-  document.addEventListener('click', function(e) {
-    flushInput();
-    var hit = findHit(e);
-    if (isCanvas(hit.el)) { e.preventDefault(); return; }
-    var tag = hit.el && hit.el.tagName ? hit.el.tagName.toLowerCase() : '';
-    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'option' && tag !== 'label') e.preventDefault();
-    emit({ type: 'click', bibId: hit.bibId, x: e.clientX, y: e.clientY });
-  }, true);
-  document.addEventListener('input', function(e) {
-    var hit = findHit(e);
-    if (!hit.bibId || !hit.el) return;
-    var val = hit.el.isContentEditable ? (hit.el.textContent || '') : hit.el.value;
-    if (typeof val !== 'string') return;
-    if (pendingInput) clearTimeout(pendingInput.t);
-    pendingInput = { bibId: hit.bibId, value: val, t: setTimeout(function(){ var p = pendingInput; pendingInput = null; if (p) emit({ type: 'input', bibId: p.bibId, value: p.value }); }, 40) };
-  }, true);
-  document.addEventListener('change', function(e) {
-    flushInput();
-    var hit = findHit(e);
-    if (!hit.bibId || !hit.el) return;
-    emit({ type: 'change', bibId: hit.bibId, tag: (hit.el.tagName || '').toLowerCase(), value: hit.el.value, checked: typeof hit.el.checked === 'boolean' ? hit.el.checked : undefined });
-  }, true);
-  document.addEventListener('keydown', function(e) {
-    var hit = findHit(e);
-    var activeCanvas = isCanvas(document.activeElement) || isCanvas(hit.el);
-    if (activeCanvas) {
-      e.preventDefault();
-      var cid = (document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-bib-id')) || hit.bibId;
-      emit({ type: 'keydown', bibId: cid, key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, isCanvas: true });
-      return;
-    }
-    if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      flushInput();
-      if (e.key === 'Enter') e.preventDefault();
-      emit({ type: 'keydown', bibId: hit.bibId, key: e.key, code: e.code, value: hit.el && 'value' in hit.el ? hit.el.value : undefined });
-    }
-  }, true);
-  document.addEventListener('keyup', function(e) {
-    var hit = findHit(e);
-    if (isCanvas(document.activeElement) || isCanvas(hit.el)) {
-      e.preventDefault();
-      var cid = (document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-bib-id')) || hit.bibId;
-      emit({ type: 'keyup', bibId: cid, key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey });
-    }
-  }, true);
-  document.addEventListener('submit', function(e) { e.preventDefault(); }, true);
-})();
-</script>`;
+        const safeTitle = escapeHtmlText(document.title || baseUrl);
+        const cspMeta = allowMirrorScripts
+          ? ''
+          : `\n  <meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; base-uri 'none';" />`;
 
         fullDocumentHtml = `<!doctype html>
-<html data-bib-nested="1" data-bib-url="${baseUrl.replace(/"/g, '&quot;')}" class="${htmlClass.replace(/"/g, '&quot;')}" style="${htmlStyle.replace(/"/g, '&quot;')}">
+<html data-bib-nested="1" data-bib-url="${escapeHtmlAttr(baseUrl)}" class="${escapeHtmlAttr(htmlClass)}" style="${escapeHtmlAttr(htmlStyle)}">
 <head>
-  <meta charset="utf-8" />
+  <meta charset="utf-8" />${cspMeta}
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${safeTitle}</title>
   ${headTags}
 </head>
-<body class="${bodyClass.replace(/"/g, '&quot;')}" style="${bodyStyle.replace(/"/g, '&quot;')}">
+<body class="${escapeHtmlAttr(bodyClass)}" style="${escapeHtmlAttr(bodyStyle)}">
   ${bodyHtml}
-  ${nestedBridge}
 </body>
 </html>`;
       }
@@ -660,9 +755,19 @@ export async function serializeFrameRecursive(
         nodeCount,
         hasStreamCanvas,
         primaryStreamCanvas,
+        scrollTop: window.scrollY || 0,
+        scrollLeft: window.scrollX || 0,
       };
     },
-    { frameKey, sid: config.sessionId, assetPath: config.assetPath, childMap: childObj, canvasQuality: quality }
+    {
+      frameKey,
+      sid: config.sessionId,
+      assetPath: config.assetPath,
+      assetToken: config.assetToken ?? '',
+      allowMirrorScripts: Boolean(config.allowMirrorScripts),
+      childMap: childObj,
+      canvasQuality: quality,
+    }
   );
 
   return {
